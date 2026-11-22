@@ -38,58 +38,48 @@ ADMIN_IDS = {8297728256, 6668205975}
 BROADCAST_DELAY = 0.05
 PROGRESS_EVERY = 50
 
-# ---------- Automation Promo Messages ----------
+# ---------- Automation Promo Messages (Human-like Drip) ----------
+# type can be "text" or "photo". 
+# If type is "photo", it expects an "image_url".
+# button is optional for both.
 MESSAGES = [
     {
-        "text": (
-            "🎁 WELCOME BONUS ALERT!\n\n"
-            "New player ka ba? May welcome treat para sa'yo! 🎉\n\n"
-            "Sa halagang P100 deposit, puwede kang maging eligible sa up to P15,000 Welcome Bonus! 💰\n\n"
-            "Check mo na ang promo mechanics para malaman kung paano mag-claim!"
-        ),
-        "button": "Try your luck",
-        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA1.jpg"
+        "type": "text",
+        "text": "Hello, are you there? 👋"
     },
     {
-        "text": (
-            "🎰 WEEKEND GAMING VIBES!\n\n"
-            "Weekend na! Time na para mag-relax at i-enjoy ang favorite games mo! 🔥\n\n"
-            "Maraming exciting games ang puwede mong subukan. Baka mahanap mo na ang bago mong favorite! 🍀"
-        ),
-        "button": "Our website",
-        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA2.jpg"
+        "type": "text",
+        "text": "🎁 WELCOME BONUS ALERT!\n\nNew player ka ba? May welcome treat para sa'yo! 🎉"
     },
     {
-        "text": (
-            "💎 100% DEPOSIT BONUS!\n\n"
-            "Gusto mo ng extra gaming credits? May bonus offer para sa'yo! 🎁\n\n"
-            "Mag-deposit at puwedeng makakuha ng up to 100% Deposit Bonus sa qualifying deposits!\n\n"
-            "Check muna ang promo terms para alam mo kung magkano ang bonus na puwede mong makuha."
-        ),
-        "button": "Try your luck",
-        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA3.jpg"
+        "type": "text",
+        "text": "Sa halagang P100 deposit, puwede kang maging eligible sa up to P15,000 Welcome Bonus! 💰"
     },
     {
-        "text": (
-            "🐉 FLOATING DRAGON — BIG WIN HIGHLIGHT!\n\n"
-            "🔥 P1 BET, P300,000 WIN!\n\n"
-            "Grabe ang featured winning result sa Floating Dragon Hold & Spin Mobile! 💸\n\n"
-            "Sa halagang P1 bet, umabot sa P300,000 ang ipinakitang panalo!\n\n"
-            "Check out the game at enjoy the spins! 🎰"
-        ),
-        "button": "Our website",
-        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA4.jpg"
+        "type": "text",
+        "text": "Check mo na ang promo mechanics para malaman kung paano mag-claim!",
+        "button": "Try your luck"
     },
     {
-        "text": (
-            "💎 ETERNAL DIAMONDS — WIN HIGHLIGHT!\n\n"
-            "🔥 P5 BET, P350,000 WIN!\n\n"
-            "Solid ang featured result sa Eternal Diamonds! ✨\n\n"
-            "Imagine, P5 ang bet at umabot sa P350,000 ang winning result na ipinakita!\n\n"
-            "Tingnan ang game at alamin kung bakit exciting itong laruin! 🎰"
-        ),
-        "button": "Try your luck",
-        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA5.jpg"
+        "type": "text",
+        "text": "🎰 WEEKEND GAMING VIBES!\n\nWeekend na! Time na para mag-relax at i-enjoy ang favorite games mo! 🔥"
+    },
+    {
+        "type": "text",
+        "text": "💎 100% DEPOSIT BONUS!\n\nGusto mo ng extra gaming credits? Mag-deposit at puwedeng makakuha ng up to 100% Deposit Bonus!",
+        "button": "Our website"
+    },
+    {
+        "type": "photo",
+        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA1.jpg",
+        "text": "🐉 FLOATING DRAGON — BIG WIN HIGHLIGHT!\n\n🔥 P1 BET, P300,000 WIN!\n\nGrabe ang featured winning result sa Floating Dragon Hold & Spin Mobile! 💸",
+        "button": "Try your luck"
+    },
+    {
+        "type": "photo",
+        "image_url": "https://raw.githubusercontent.com/oluwaseunalli32-lang/philisteps/main/HA2.jpg",
+        "text": "💎 ETERNAL DIAMONDS — WIN HIGHLIGHT!\n\n🔥 P5 BET, P350,000 WIN!\n\nSolid ang featured result sa Eternal Diamonds! ✨",
+        "button": "Our website"
     }
 ]
 
@@ -323,29 +313,35 @@ async def send_promo_message(context: ContextTypes.DEFAULT_TYPE):
         return
 
     msg = MESSAGES[index]
-    keyboard = [[InlineKeyboardButton(msg["button"], url=REGISTER_URL)]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    # Check if the message has a button
+    reply_markup = None
+    if "button" in msg:
+        keyboard = [[InlineKeyboardButton(msg["button"], url=REGISTER_URL)]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
 
     try:
-        await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=msg["image_url"],
-            caption=msg["text"],
-            reply_markup=reply_markup
-        )
+        if msg["type"] == "photo":
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=msg["image_url"],
+                caption=msg["text"],
+                reply_markup=reply_markup
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=msg["text"],
+                reply_markup=reply_markup
+            )
     except Exception as e:
-        logger.error(f"Error sending image URL to {chat_id}: {e}")
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=msg["text"],
-            reply_markup=reply_markup
-        )
+        logger.error(f"Error sending promo to {chat_id}: {e}")
 
-    # Schedule next message in 1 hour
+    # Schedule the NEXT message exactly 60 seconds (1 minute) later
     if index + 1 < len(MESSAGES):
         context.job_queue.run_once(
             send_promo_message,
-            when=3600,
+            when=60,  # 1 MINUTE INTERVAL
             chat_id=chat_id,
             data={"index": index + 1},
             name=f"promo_{chat_id}_{index+1}"
@@ -384,10 +380,10 @@ async def admin_toggle_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not is_on:
         # Turning ON
-        await context.bot.send_message(query.message.chat_id, "🤖 Auto-Promo: ✅ ON\n\nStarting sequence for all users...")
+        await context.bot.send_message(query.message.chat_id, "🤖 Auto-Promo: ✅ ON\n\nStarting human-like sequence (1 minute intervals)...")
         users = bot_data.get("users", {})
         for uid in users:
-            if int(uid) not in ADMIN_IDS:  # Don't spam the admin panel
+            if int(uid) not in ADMIN_IDS:
                 await _start_auto_promo(int(uid), context)
     else:
         # Turning OFF
@@ -724,7 +720,6 @@ async def handle_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYP
 
 # ---------- Reminder ----------
 async def send_rotating_reminder(context: ContextTypes.DEFAULT_TYPE):
-    # Pause the 5-hour reminder if Auto-Promo is active so they don't clash
     if context.application.bot_data.get("auto_promo"):
         return
 
