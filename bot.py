@@ -1,6 +1,24 @@
 #!/usr/bin/env python3
 """
-philisteps bot — global promo scheduler + paginated admin panel.
+Educational Telegram bot — daily lessons, admin panel, broadcast.
+
+Same infrastructure as before:
+  * Persistent users (seed_users.json + users.json merge)
+  * Paginated admin panel (20 users / page)
+  * Broadcast fan-out with safe pacing
+  * Conflict-safe startup (grace delay + drop_pending_updates)
+
+Replaces gambling promos with a daily educational lesson.
+Users opt-in with /start, opt-out with /stop. Admin can broadcast anytime.
+
+Required env vars on Render:
+    BOT_TOKEN   — bot token from @BotFather
+    ADMIN_ID    — your Telegram numeric id (default: 8297728256)
+    ADMIN_IDS   — optional, comma-separated extra admins
+
+Files:
+    seed_users.json — committed to repo, permanent user list
+    users.json      — runtime, ephemeral on Render free tier
 """
 
 import asyncio
@@ -35,19 +53,18 @@ ADMIN_IDS = {
 }
 ADMIN_IDS.add(ADMIN_ID)
 
-REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
-
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
 
 BROADCAST_DELAY = 0.3
-PROMO_INTERVAL_SECONDS = 5 * 3600
-PROMO_START_DELAY = 5 * 3600
+LESSON_INTERVAL_SECONDS = 24 * 3600     # daily lesson
+LESSON_START_DELAY = 10 * 60            # first lesson 10 min after boot
 STARTUP_GRACE_SECONDS = 20
 PH_TZ = timezone(timedelta(hours=8))
+
 ADMIN_PAGE_SIZE = 20
 TG_SAFE_CHUNK = 3800
-GLOBAL_PROMO_JOB_NAME = "global_promo"
+GLOBAL_LESSON_JOB_NAME = "global_lesson"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging
@@ -56,38 +73,48 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s | %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger("philisteps")
+logger = logging.getLogger("edu-bot")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Texts
+# Lesson content — replace these with your own. Each is a standalone message.
 # ─────────────────────────────────────────────────────────────────────────────
-TEXTS = {
-    "en": {
-        "welcome": "👋 *Welcome!*\n\nYou're 1 click away to win 50,000 pesos.",
-        "instructions": (
-            "Deposit 100 pesos now. Then bet twice with just 1 peso. "
-            "Wait for 5 seconds and bet with 1.5 pesos which will unlock "
-            "god mode on the machine."
-        ),
-    },
-    "tl": {
-        "welcome": "👋 *Maligayang pagdating!*\n\nIsang click na lang para manalo ng 50,000 pesos.",
-        "instructions": (
-            "Mag-deposit ng 100 pesos ngayon. Mag-bet ng 1.5 pesos para "
-            "ma-unlock ang god mode sa machine."
-        ),
-    },
-}
+LESSONS = [
+    "💡 *Lesson 1 — Compound Interest*\n\n"
+    "Saving ₱100/month at 5% annual interest grows to about ₱15,500 in 10 years. "
+    "That's 29% more than the ₱12,000 you put in. The earlier you start, the more "
+    "compound growth you capture.",
 
-PROMO_MESSAGES = [
-    "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
-    "Have you spun the wheel today? Your luck could change in one spin!",
-    "50,000 pesos is still waiting for you. One click could change everything.",
-    "Players are winning right now — don't miss tonight's hot streaks!",
-    "⏰ Quick reminder: your 50,000 pesos bonus is still available. Tap below to claim it!",
-    "Ready to play like a pro? Register now and I'll send you the winning game.",
-    "Your free entry hasn't been used yet — 50,000 pesos could be yours today!",
-    "Didn't you want to win today? One tap is all it takes to get started.",
+    "📚 *Lesson 2 — Pomodoro Technique*\n\n"
+    "Work in 25-minute focused blocks followed by 5-minute breaks. After 4 blocks, "
+    "take a longer break. Studies show this can improve retention and reduce burnout "
+    "compared to long, unfocused sessions.",
+
+    "🧠 *Lesson 3 — Spaced Repetition*\n\n"
+    "Review new material after 1 day, 3 days, 1 week, and 1 month. Your brain "
+    "retains information far better when review is spaced out than when you cram.",
+
+    "💰 *Lesson 4 — Emergency Fund*\n\n"
+    "Aim to save 3–6 months of essential expenses in an easily accessible account. "
+    "This protects you from debt if you lose income or face a sudden expense.",
+
+    "🔬 *Lesson 5 — Science Fact*\n\n"
+    "A teaspoon of neutron star material would weigh about 6 billion tons on Earth. "
+    "Neutron stars are the densest objects in the universe after black holes.",
+
+    "📖 *Lesson 6 — Active Recall*\n\n"
+    "Instead of re-reading notes, close the book and try to recall the key points "
+    "from memory. This feels harder — that's the point. Active recall is one of the "
+    "most effective study methods known to learning science.",
+
+    "🎯 *Lesson 7 — SMART Goals*\n\n"
+    "Make goals *S*pecific, *M*easurable, *A*chievable, *R*elevant, and *T*ime-bound. "
+    "Instead of 'save more', write 'save ₱2,000/month by December 2026'. Clarity "
+    "drives action.",
+
+    "🌱 *Lesson 8 — Habit Stacking*\n\n"
+    "Attach a new habit to an existing one. 'After I pour my morning coffee, I will "
+    "review my budget for 2 minutes.' The existing habit becomes the cue — no willpower "
+    "needed.",
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -128,6 +155,8 @@ def register_user(context, user, is_admin=False):
         "name": (user.full_name or existing.get("name", "")).strip(),
         "lang": existing.get("lang", ""),
         "is_admin": existing.get("is_admin", False) or is_admin,
+        "subscribed": existing.get("subscribed", True),  # default: yes on /start
+        "lessons_received": existing.get("lessons_received", 0),
     }
     save_users(users)
     return users[uid]
@@ -147,22 +176,22 @@ def is_admin_user(user_id: int, context=None) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Keyboards
 # ─────────────────────────────────────────────────────────────────────────────
-def promo_keyboard():
+def lesson_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
-        [InlineKeyboardButton("Play now", callback_data="reminder_play")],
+        [InlineKeyboardButton("📖 Next lesson now", callback_data="lesson_next")],
+        [InlineKeyboardButton("🔕 Stop daily lessons", callback_data="lesson_stop")],
     ])
 
 
-def language_keyboard():
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
-        InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl"),
-    ]])
+def welcome_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, send me lessons", callback_data="sub_yes")],
+        [InlineKeyboardButton("📖 Show me one now", callback_data="lesson_next")],
+    ])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin panel — paginated so it never exceeds Telegram's 4096-char limit
+# Admin panel (paginated — unchanged from working version)
 # ─────────────────────────────────────────────────────────────────────────────
 def _format_user_line(i, uid, u):
     if u.get("username"):
@@ -170,10 +199,10 @@ def _format_user_line(i, uid, u):
     else:
         username = "(no username)"
     name = u.get("name") or "(no name)"
-    lang = u.get("lang") or "—"
+    sub = "✅" if u.get("subscribed") else "🔕"
     is_adm = u.get("is_admin") or int(uid) in ADMIN_IDS
     tag = " [ADMIN]" if is_adm else ""
-    return f"{i}. {username} — <code>{uid}</code> — {name} — lang: {lang}{tag}"
+    return f"{i}. {username} — <code>{uid}</code> — {name} — {sub}{tag}"
 
 
 def _ordered(users):
@@ -187,12 +216,17 @@ def _ordered(users):
 def _build_admin_page(users, page):
     ordered = _ordered(users)
     total = len(ordered)
+    subscribed = sum(1 for _, u in ordered if u.get("subscribed"))
     total_pages = max(1, (total + ADMIN_PAGE_SIZE - 1) // ADMIN_PAGE_SIZE)
     page = max(1, min(page, total_pages))
     start = (page - 1) * ADMIN_PAGE_SIZE
     page_items = ordered[start:start + ADMIN_PAGE_SIZE]
 
-    lines = [f"👥 <strong>Total users: {total}</strong>  (page {page}/{total_pages})"]
+    header = (
+        f"👥 <strong>Total users: {total}</strong>  "
+        f"(subscribed: {subscribed}, page {page}/{total_pages})"
+    )
+    lines = [header]
     for i, (uid, u) in enumerate(page_items, start + 1):
         lines.append(_format_user_line(i, uid, u))
     text = "\n".join(lines)
@@ -210,17 +244,11 @@ def _build_admin_page(users, page):
         InlineKeyboardButton("🔄 Refresh", callback_data=f"admin_page_{page}"),
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
     ])
-    buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
     return text, InlineKeyboardMarkup(buttons)
 
 
 async def send_admin_panel(update, context, page=1, edit=False):
-    try:
-        users = get_users(context)
-    except Exception as e:
-        logger.error("get_users failed: %s", e, exc_info=e)
-        await context.bot.send_message(update.effective_chat.id, f"⚠️ {e}")
-        return
+    users = get_users(context)
     text, kb = _build_admin_page(users, page)
     if edit and update.callback_query:
         try:
@@ -258,10 +286,9 @@ async def send_full_list(update, context):
     users = get_users(context)
     chunks = _chunk_users(users)
     chat_id = update.effective_chat.id
-    total = len(chunks)
-    await context.bot.send_message(chat_id, f"📋 Sending {len(users)} users in {total} message(s)…")
+    await context.bot.send_message(chat_id, f"📋 Sending {len(users)} users in {len(chunks)} message(s)…")
     for i, lines in enumerate(chunks, 1):
-        header = f"<strong>Users — part {i}/{total}</strong>\n\n"
+        header = f"<strong>Users — part {i}/{len(chunks)}</strong>\n\n"
         try:
             await context.bot.send_message(chat_id, header + "\n".join(lines), parse_mode=ParseMode.HTML)
         except Exception as e:
@@ -273,130 +300,226 @@ async def notify_admin_new_user(context, user):
     if user.id in ADMIN_IDS:
         return
     uname = f"@{user.username}" if user.username else "(no username)"
-    name = user.full_name or "(no name)"
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    text = (
-        "🆕 <strong>New user started the bot</strong>\n\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"👤 Username: {uname}\n"
-        f"📝 Name: {name}\n"
-        f"🕐 Time: {ts}"
-    )
     try:
-        await context.bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML)
+        await context.bot.send_message(
+            ADMIN_ID,
+            "🆕 <strong>New user started the bot</strong>\n\n"
+            f"🆔 ID: <code>{user.id}</code>\n"
+            f"👤 Username: {uname}\n"
+            f"📝 Name: {user.full_name or '(no name)'}\n"
+            f"🕐 Time: {ts}",
+            parse_mode=ParseMode.HTML,
+        )
     except Exception as e:
         logger.warning("admin notify failed: %s", e)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Global promo job — one job fires every 5h and messages all users at once
-# (matches the 5h cadence in the export: promos at :43:52 every 5 hours)
+# Lesson scheduler
 # ─────────────────────────────────────────────────────────────────────────────
-async def send_global_promo(context):
+def _next_lesson_for(context, uid) -> str:
     users = get_users(context)
-    idx = context.application.bot_data.get("promo_global_idx", 0)
-    msg = PROMO_MESSAGES[idx % len(PROMO_MESSAGES)]
-    context.application.bot_data["promo_global_idx"] = idx + 1
+    rec = users.get(str(uid), {})
+    idx = rec.get("lessons_received", 0)
+    return LESSONS[idx % len(LESSONS)]
 
-    sent = failed = 0
-    for uid in list(users.keys()):
+
+def _bump_lesson_count(context, uid):
+    users = get_users(context)
+    uid = str(uid)
+    if uid in users:
+        users[uid]["lessons_received"] = users[uid].get("lessons_received", 0) + 1
+        save_users(users)
+
+
+async def send_global_lesson(context):
+    users = get_users(context)
+    idx = context.application.bot_data.get("global_lesson_idx", 0)
+    lesson = LESSONS[idx % len(LESSONS)]
+    context.application.bot_data["global_lesson_idx"] = idx + 1
+
+    sent = failed = skipped = 0
+    for uid, u in list(users.items()):
+        if not u.get("subscribed"):
+            skipped += 1
+            continue
         try:
             await context.bot.send_message(
-                chat_id=int(uid), text=msg, reply_markup=promo_keyboard(),
+                chat_id=int(uid), text=lesson,
+                parse_mode=ParseMode.MARKDOWN, reply_markup=lesson_keyboard(),
             )
+            users[uid]["lessons_received"] = u.get("lessons_received", 0) + 1
             sent += 1
         except Exception as e:
             failed += 1
-            logger.info("promo to %s failed: %s", uid, e)
+            logger.info("lesson to %s failed: %s", uid, e)
         await asyncio.sleep(0.3)
 
-    logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
+    save_users(users)
+    logger.info("Lesson #%d: sent=%d failed=%d skipped=%d", idx + 1, sent, failed, skipped)
 
 
-def schedule_global_promo(job_queue):
-    for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
+def schedule_global_lesson(job_queue):
+    for job in job_queue.get_jobs_by_name(GLOBAL_LESSON_JOB_NAME):
         job.schedule_removal()
     job_queue.run_repeating(
-        send_global_promo,
-        interval=PROMO_INTERVAL_SECONDS,
-        first=PROMO_START_DELAY,
-        name=GLOBAL_PROMO_JOB_NAME,
+        send_global_lesson,
+        interval=LESSON_INTERVAL_SECONDS,
+        first=LESSON_START_DELAY,
+        name=GLOBAL_LESSON_JOB_NAME,
     )
     logger.info(
-        "Global promo scheduled: first in %ds, then every %ds",
-        PROMO_START_DELAY, PROMO_INTERVAL_SECONDS,
+        "Lesson scheduler: first in %ds, then every %ds",
+        LESSON_START_DELAY, LESSON_INTERVAL_SECONDS,
     )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User handlers
+# User commands
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context):
     user = update.effective_user
     is_adm = is_admin_user(user.id, context)
-    logger.info("/start from %s (%s) admin=%s", user.id, user.username, is_adm)
     register_user(context, user, is_admin=is_adm)
 
     if is_adm:
         await send_admin_panel(update, context, page=1)
-    else:
-        await update.message.reply_text(
-            TEXTS["en"]["welcome"],
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=language_keyboard(),
-        )
-        await notify_admin_new_user(context, user)
+        return
 
-
-async def cb_language(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    lang = "en" if q.data == "lang_en" else "tl"
-    users = get_users(context)
-    uid = str(q.from_user.id)
-    if uid in users:
-        users[uid]["lang"] = lang
-        save_users(users)
-    await q.edit_message_text(
-        TEXTS[lang]["welcome"] + "\n\n" + TEXTS[lang]["instructions"],
+    await update.message.reply_text(
+        f"👋 *Welcome, {user.first_name}!*\n\n"
+        "I send a short educational lesson every day — finance, study tips, "
+        "science facts, and more.\n\n"
+        "Tap the button below to confirm, or use these commands:\n"
+        "• /lesson — get a lesson right now\n"
+        "• /topics — see what I teach\n"
+        "• /stop — stop daily lessons\n"
+        "• /help — all commands",
         parse_mode=ParseMode.MARKDOWN,
-        reply_markup=promo_keyboard(),
+        reply_markup=welcome_keyboard(),
+    )
+    await notify_admin_new_user(context, user)
+
+
+async def cmd_lesson(update: Update, context):
+    uid = update.effective_user.id
+    lesson = _next_lesson_for(context, uid)
+    await update.message.reply_text(
+        lesson, parse_mode=ParseMode.MARKDOWN, reply_markup=lesson_keyboard(),
+    )
+    _bump_lesson_count(context, uid)
+
+
+async def cmd_topics(update: Update, context):
+    await update.message.reply_text(
+        "📚 *Topics I teach*\n\n"
+        "• 💰 Personal finance — saving, budgeting, compound interest\n"
+        "• 🧠 Learning science — active recall, spaced repetition, Pomodoro\n"
+        "• 🔬 Science facts — quick curiosities\n"
+        "• 🌱 Habits — stacking, small changes that compound\n\n"
+        "One lesson a day. Reply with /stop to opt out anytime.",
+        parse_mode=ParseMode.MARKDOWN,
     )
 
 
-async def cb_reminder_play(update: Update, context):
+async def cmd_stop(update: Update, context):
+    uid = str(update.effective_user.id)
+    users = get_users(context)
+    if uid in users:
+        users[uid]["subscribed"] = False
+        save_users(users)
+    await update.message.reply_text(
+        "🔕 You won't receive daily lessons anymore.\n\n"
+        "Send /start to re-subscribe anytime."
+    )
+
+
+async def cmd_help(update: Update, context):
+    await update.message.reply_text(
+        "*Commands*\n\n"
+        "/start — subscribe to daily lessons\n"
+        "/lesson — get a lesson now\n"
+        "/topics — what I teach\n"
+        "/stop — stop daily lessons\n"
+        "/help — this message\n\n"
+        "One short lesson a day. No spam.",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+async def cb_sub_yes(update: Update, context):
+    q = update.callback_query
+    await q.answer("Subscribed ✅")
+    uid = str(q.from_user.id)
+    users = get_users(context)
+    if uid in users:
+        users[uid]["subscribed"] = True
+        save_users(users)
+    await q.edit_message_text(
+        "✅ You're subscribed. Your first lesson is on its way!"
+    )
+    lesson = _next_lesson_for(context, q.from_user.id)
+    await context.bot.send_message(
+        q.from_user.id, lesson,
+        parse_mode=ParseMode.MARKDOWN, reply_markup=lesson_keyboard(),
+    )
+    _bump_lesson_count(context, q.from_user.id)
+
+
+async def cb_lesson_next(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.reply_text("Tap below 👇", reply_markup=promo_keyboard())
+    lesson = _next_lesson_for(context, q.from_user.id)
+    await context.bot.send_message(
+        q.from_user.id, lesson,
+        parse_mode=ParseMode.MARKDOWN, reply_markup=lesson_keyboard(),
+    )
+    _bump_lesson_count(context, q.from_user.id)
+
+
+async def cb_lesson_stop(update: Update, context):
+    q = update.callback_query
+    await q.answer("Unsubscribed 🔕")
+    uid = str(q.from_user.id)
+    users = get_users(context)
+    if uid in users:
+        users[uid]["subscribed"] = False
+        save_users(users)
+    await q.edit_message_text(
+        "🔕 Daily lessons stopped. Send /start anytime to resume."
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin handlers
+# Admin commands
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_admin(update: Update, context):
-    uid = update.effective_user.id
-    logger.info("/admin from %s", uid)
-    if not is_admin_user(uid, context):
+    if not is_admin_user(update.effective_user.id, context):
         await update.message.reply_text(
-            f"⛔ Not authorised.\nYour ID: {uid}\nExpected: {sorted(ADMIN_IDS)}"
+            f"⛔ Not authorised.\nYour ID: {update.effective_user.id}"
         )
         return
     await send_admin_panel(update, context, page=1)
 
 
-async def cmd_whoami(update: Update, context):
-    uid = update.effective_user.id
-    users = get_users(context)
-    rec = users.get(str(uid), {})
+async def cmd_broadcast(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
+        return
+    context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
     await update.message.reply_text(
-        f"Your ID: {uid}\n"
-        f"ADMIN_ID: {ADMIN_ID}\n"
-        f"ADMIN_IDS: {sorted(ADMIN_IDS)}\n"
-        f"In file: {str(uid) in users}\n"
-        f"is_admin flag: {rec.get('is_admin')}\n"
-        f"is_admin_user(): {is_admin_user(uid, context)}\n"
-        f"Total users loaded: {len(users)}"
+        "📢 <strong>Broadcast mode</strong>\n\n"
+        "Send the message to broadcast. It can be text, photo, video, etc.\n"
+        "/cancel to abort.",
+        parse_mode=ParseMode.HTML,
     )
+
+
+async def cmd_cancel(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
+        return
+    context.application.bot_data.pop("awaiting_broadcast", None)
+    await update.message.reply_text("Cancelled.")
 
 
 async def cb_admin_page(update: Update, context):
@@ -419,38 +542,6 @@ async def cb_admin_full(update: Update, context):
         return
     await q.answer()
     await send_full_list(update, context)
-
-
-async def cb_admin_proceed(update: Update, context):
-    q = update.callback_query
-    if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
-        return
-    await q.answer()
-    await update.effective_chat.send_message(
-        TEXTS["en"]["welcome"],
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=language_keyboard(),
-    )
-
-
-async def cmd_broadcast(update: Update, context):
-    if not is_admin_user(update.effective_user.id, context):
-        return
-    context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
-    await update.message.reply_text(
-        "📢 <strong>Broadcast mode</strong>\n\n"
-        "Send the message you want to broadcast to all users. "
-        "/cancel to abort.",
-        parse_mode=ParseMode.HTML,
-    )
-
-
-async def cmd_cancel(update: Update, context):
-    if not is_admin_user(update.effective_user.id, context):
-        return
-    context.application.bot_data.pop("awaiting_broadcast", None)
-    await update.message.reply_text("Broadcast cancelled.")
 
 
 async def handle_broadcast_payload(update: Update, context):
@@ -500,7 +591,7 @@ async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
-    schedule_global_promo(app.job_queue)
+    schedule_global_lesson(app.job_queue)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -518,15 +609,21 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("lesson", cmd_lesson))
+    app.add_handler(CommandHandler("topics", cmd_topics))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("help", cmd_help))
+
     app.add_handler(CommandHandler("admin", cmd_admin))
-    app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
-    app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
-    app.add_handler(CallbackQueryHandler(cb_language, pattern=r"^lang_(en|tl)$"))
-    app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern=r"^reminder_play$"))
+    app.add_handler(CallbackQueryHandler(cb_sub_yes, pattern=r"^sub_yes$"))
+    app.add_handler(CallbackQueryHandler(cb_lesson_next, pattern=r"^lesson_next$"))
+    app.add_handler(CallbackQueryHandler(cb_lesson_stop, pattern=r"^lesson_stop$"))
+
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
     app.add_error_handler(error_handler)
 
