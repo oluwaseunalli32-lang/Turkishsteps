@@ -1,29 +1,25 @@
 #!/usr/bin/env python3
 """
-philisteps Telegram bot — reconstructed version.
+philisteps Telegram bot — full hardened version.
 
-Deploy on Render as a Background Worker (Procfile: `worker: python bot.py`).
-Required env vars on Render:
-    BOT_TOKEN  — Telegram bot token
-    ADMIN_ID   — 8297728256 (your admin user id; optional, defaults below)
-
-Files:
-    seed_users.json  — committed to GitHub, permanent list of users
-    users.json       — runtime file, overwritten on each new user (free-tier: ephemeral)
+Fixes included:
+  * Conflict-safe startup (delay + error handler + drop_pending_updates)
+  * Persistent user list (seed_users.json + users.json merge)
+  * Multi-admin (ADMIN_ID env + ADMIN_IDS env + is_admin flag in file)
+  * Promo job-queue duplicate bug (cancel-before-schedule)
+  * Safe broadcast pacing (0.3s / ~3 msg per second)
 """
 
 import asyncio
 import json
 import logging
 import os
+import time
 from datetime import datetime
 
-from telegram import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Update,
-)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -36,16 +32,28 @@ from telegram.ext import (
 # ─────────────────────────────────────────────────────────────────────────────
 # Config
 # ─────────────────────────────────────────────────────────────────────────────
-TOKEN        = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID     = int(os.environ.get("ADMIN_ID", "8297728256"))
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+if not TOKEN:
+    raise SystemExit("BOT_TOKEN env var not set on Render")
+
+# Multi-admin: ADMIN_ID (primary) + ADMIN_IDS (comma list) + is_admin flag in file
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "8297728256"))
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.environ.get("ADMIN_IDS", "").split(",")
+    if x.strip()
+}
+ADMIN_IDS.add(ADMIN_ID)
+
 REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
 
-SEED_FILE  = "seed_users.json"   # committed to repo — permanent
-USERS_FILE = "users.json"        # runtime — wiped on Render free tier
+SEED_FILE = "seed_users.json"
+USERS_FILE = "users.json"
 
-BROADCAST_DELAY        = 0.3          # seconds between broadcast messages (safe against 429s)
-PROMO_INTERVAL_SECONDS = 5 * 3600     # 5h between promo messages
-PROMO_START_DELAY      = 5 * 60       # first promo fires 5 min after /start
+BROADCAST_DELAY = 0.3
+PROMO_INTERVAL_SECONDS = 5 * 3600
+PROMO_START_DELAY = 5 * 60
+STARTUP_GRACE_SECONDS = 20  # let any prior instance die before polling
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging
@@ -61,12 +69,8 @@ logger = logging.getLogger("philisteps")
 # ─────────────────────────────────────────────────────────────────────────────
 TEXTS = {
     "en": {
-        "welcome": (
-            "👋 *Welcome!*\n\n"
-            "You're 1 click away to win 50,000 pesos."
-        ),
-        # ⚠️ WARNING — this text is deceptive ("god mode" is not a real feature).
-        # Replace before broadcasting to real users. Kept here for drop-in parity.
+        "welcome": "👋 *Welcome!*\n\nYou're 1 click away to win 50,000 pesos.",
+        # ⚠️ WARNING — replace this before broadcasting to real users.
         "instructions": (
             "Deposit 100 pesos now. Then bet twice with just 1 peso. "
             "Wait for 5 seconds and bet with 1.5 pesos which will unlock "
@@ -74,10 +78,7 @@ TEXTS = {
         ),
     },
     "tl": {
-        "welcome": (
-            "👋 *Maligayang pagdating!*\n\n"
-            "Isang click na lang para manalo ng 50,000 pesos."
-        ),
+        "welcome": "👋 *Maligayang pagdating!*\n\nIsang click na lang para manalo ng 50,000 pesos.",
         "instructions": (
             "Mag-deposit ng 100 pesos ngayon. Mag-bet ng 1.5 pesos para "
             "ma-unlock ang god mode sa machine."
@@ -85,7 +86,6 @@ TEXTS = {
     },
 }
 
-# Promo messages exactly as seen in your export (rotated one per cycle).
 PROMO_MESSAGES = [
     "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
     "Have you spun the wheel today? Your luck could change in one spin!",
@@ -98,10 +98,9 @@ PROMO_MESSAGES = [
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User persistence — seed file (permanent) + runtime file (best-effort)
+# User persistence
 # ─────────────────────────────────────────────────────────────────────────────
 def load_all_users() -> dict:
-    """Merge the committed seed file with the (possibly empty) runtime file."""
     users = {}
     for path in (SEED_FILE, USERS_FILE):
         try:
@@ -118,7 +117,6 @@ def load_users() -> dict:
 
 
 def save_users(users: dict) -> None:
-    """Persist runtime additions only — never touch the seed file."""
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             json.dump(users, f, indent=2, ensure_ascii=False)
@@ -147,51 +145,61 @@ def register_user(context, user, is_admin=False):
     return users[uid]
 
 
+def is_admin_user(user_id: int, context: ContextTypes.DEFAULT_TYPE = None) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    if context is not None:
+        users = get_users(context)
+        rec = users.get(str(user_id))
+        if rec and rec.get("is_admin"):
+            return True
+    return False
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Keyboards
 # ─────────────────────────────────────────────────────────────────────────────
-def promo_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
-            [InlineKeyboardButton("Play now", callback_data="reminder_play")],
-        ]
-    )
+def promo_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
+        [InlineKeyboardButton("Play now", callback_data="reminder_play")],
+    ])
 
 
-def admin_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("🔄 Refresh list", callback_data="admin_refresh")],
-            [InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")],
-        ]
-    )
+def admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh list", callback_data="admin_refresh")],
+        [InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")],
+    ])
 
 
-def language_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[
-            InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
-            InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl"),
-        ]]
-    )
+def language_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
+        InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl"),
+    ]])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin helpers
+# Admin panel
 # ─────────────────────────────────────────────────────────────────────────────
-def _format_user_line(i, uid, u) -> str:
+def _format_user_line(i, uid, u):
     username = f"@{u['username']}" if u.get("username") else "(no username)"
     name = u.get("name") or "(no name)"
     lang = u.get("lang") or "—"
-    tag = " [ADMIN]" if u.get("is_admin") else ""
+    is_adm = u.get("is_admin") or int(uid) in ADMIN_IDS
+    tag = " [ADMIN]" if is_adm else ""
     return f"{i}. {username} — <code>{uid}</code> — {name} — lang: {lang}{tag}"
 
 
 async def send_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE, edit=False):
     users = get_users(context)
     lines = [f"👥 <b>Total users: {len(users)}</b>"]
-    ordered = sorted(users.items(), key=lambda kv: kv[1].get("is_admin", False), reverse=True)
+    ordered = sorted(
+        users.items(),
+        key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS),
+        reverse=True,
+    )
     for i, (uid, u) in enumerate(ordered, 1):
         lines.append(_format_user_line(i, uid, u))
     text = "\n".join(lines)
@@ -200,7 +208,7 @@ async def send_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE, e
     if edit and update.callback_query:
         try:
             await update.callback_query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=kb
+                text, parse_mode=ParseMode.HTML, reply_markup=kb,
             )
             return
         except Exception:
@@ -210,11 +218,11 @@ async def send_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE, e
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     else:
         await context.bot.send_message(
-            update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb
+            update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb,
         )
 
 
-async def notify_admin_new_user(context: ContextTypes.DEFAULT_TYPE, user):
+async def notify_admin_new_user(context, user):
     uname = f"@{user.username}" if user.username else "(no username)"
     name = user.full_name or "(no name)"
     ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
@@ -232,20 +240,18 @@ async def notify_admin_new_user(context: ContextTypes.DEFAULT_TYPE, user):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Promo scheduling — ONE job per chat, cancelled before re-arming
-# (fixes the run_repeating duplication bug from the original code)
+# Promo scheduling — one job per chat, cancel before re-arming
 # ─────────────────────────────────────────────────────────────────────────────
-def _cancel_promo_job(chat_id, job_queue) -> None:
+def _cancel_promo_job(chat_id, job_queue):
     for job in job_queue.get_jobs_by_name(f"promo_{chat_id}"):
         job.schedule_removal()
 
 
-async def send_promo_message(context: ContextTypes.DEFAULT_TYPE):
+async def send_promo_message(context):
     job = context.job
     chat_id = job.chat_id
     users = get_users(context)
     user = users.get(str(chat_id))
-
     if not user or not user.get("auto_promo"):
         _cancel_promo_job(chat_id, context.job_queue)
         return
@@ -256,15 +262,13 @@ async def send_promo_message(context: ContextTypes.DEFAULT_TYPE):
     idx_map[str(chat_id)] = idx + 1
 
     try:
-        await context.bot.send_message(
-            chat_id=chat_id, text=msg, reply_markup=promo_keyboard()
-        )
+        await context.bot.send_message(chat_id=chat_id, text=msg, reply_markup=promo_keyboard())
     except Exception as e:
         logger.warning("Promo to %s failed: %s — removing job", chat_id, e)
         _cancel_promo_job(chat_id, context.job_queue)
 
 
-def start_auto_promo(chat_id: int, job_queue) -> None:
+def start_auto_promo(chat_id, job_queue):
     _cancel_promo_job(chat_id, job_queue)
     job_queue.run_repeating(
         send_promo_message,
@@ -276,29 +280,27 @@ def start_auto_promo(chat_id: int, job_queue) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Handlers — user flow
+# User handlers
 # ─────────────────────────────────────────────────────────────────────────────
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_start(update: Update, context):
     user = update.effective_user
-    is_admin = user.id == ADMIN_ID
-    rec = register_user(context, user, is_admin=is_admin)
+    is_adm = is_admin_user(user.id, context)
+    register_user(context, user, is_admin=is_adm)
 
     await update.message.reply_text(
         TEXTS["en"]["welcome"],
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=language_keyboard(),
     )
-
     await notify_admin_new_user(context, user)
 
-    # Turn on auto-promo for this user
     users = get_users(context)
     users[str(user.id)]["auto_promo"] = True
     save_users(users)
     start_auto_promo(user.id, context.job_queue)
 
 
-async def cb_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cb_language(update: Update, context):
     q = update.callback_query
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tl"
@@ -314,33 +316,31 @@ async def cb_language(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cb_reminder_play(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.reply_text(
-        "Tap the button below to register 👇", reply_markup=promo_keyboard()
-    )
+    await q.message.reply_text("Tap the button below to register 👇", reply_markup=promo_keyboard())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Handlers — admin
+# Admin handlers
 # ─────────────────────────────────────────────────────────────────────────────
-async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+async def cmd_admin(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
         return
     await send_admin_panel(update, context)
 
 
-async def cb_admin_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+async def cb_admin_refresh(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
         await update.callback_query.answer()
         return
     await update.callback_query.answer()
     await send_admin_panel(update, context, edit=True)
 
 
-async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+async def cb_admin_proceed(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
         await update.callback_query.answer()
         return
     await update.callback_query.answer()
@@ -351,40 +351,36 @@ async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+async def cmd_broadcast(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
         return
     context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
     await update.message.reply_text(
         "📢 <b>Broadcast mode</b>\n\n"
-        "Send me the message you want to broadcast to all users. It can be text, "
-        "photo, video, sticker, document, forwarded content, etc.\n\n"
+        "Send me the message you want to broadcast to all users. "
+        "It can be text, photo, video, sticker, document, forwarded content, etc.\n\n"
         "Type /cancel to abort.",
         parse_mode=ParseMode.HTML,
     )
 
 
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+async def cmd_cancel(update: Update, context):
+    if not is_admin_user(update.effective_user.id, context):
         return
     context.application.bot_data.pop("awaiting_broadcast", None)
     await update.message.reply_text("Broadcast cancelled.")
 
 
-async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Catches the admin's next message after /broadcast and fans it out."""
+async def handle_broadcast_payload(update: Update, context):
     chat_id = context.application.bot_data.get("awaiting_broadcast")
     if not chat_id or update.effective_chat.id != chat_id:
         return
-    if update.effective_user.id != ADMIN_ID:
+    if not is_admin_user(update.effective_user.id, context):
         return
 
     context.application.bot_data.pop("awaiting_broadcast", None)
-
     users = get_users(context)
-    total = len(users)
-    delivered = 0
-    failed = 0
+    total, delivered, failed = len(users), 0, 0
 
     for uid in users:
         try:
@@ -405,7 +401,22 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Startup hook — populates memory + re-arms promo jobs
+# Global error handler — makes Conflict visible + actionable
+# ─────────────────────────────────────────────────────────────────────────────
+async def error_handler(update: object, context):
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.error(
+            "⚠️ CONFLICT: another instance is polling with the same token. "
+            "Go to render.com → check for a duplicate worker/web service, "
+            "or run `deleteWebhook` on the bot token. Current update: %s", update,
+        )
+    else:
+        logger.error("Update %s caused error %s", update, err, exc_info=err)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Startup hook
 # ─────────────────────────────────────────────────────────────────────────────
 async def on_startup(app: Application):
     users = load_all_users()
@@ -427,30 +438,38 @@ async def on_startup(app: Application):
 # main
 # ─────────────────────────────────────────────────────────────────────────────
 def main():
-    if not TOKEN:
-        raise SystemExit("BOT_TOKEN env var not set")
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(on_startup)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .build()
+    )
 
-    app = Application.builder().token(TOKEN).post_init(on_startup).build()
-
-    # User commands
     app.add_handler(CommandHandler("start", cmd_start))
-
-    # Admin commands
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
 
-    # Callbacks
-    app.add_handler(CallbackQueryHandler(cb_admin_refresh,   pattern="^admin_refresh$"))
-    app.add_handler(CallbackQueryHandler(cb_admin_proceed,   pattern="^admin_proceed$"))
-    app.add_handler(CallbackQueryHandler(cb_language,        pattern="^lang_(en|tl)$"))
-    app.add_handler(CallbackQueryHandler(cb_reminder_play,   pattern="^reminder_play$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_refresh, pattern="^admin_refresh$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern="^admin_proceed$"))
+    app.add_handler(CallbackQueryHandler(cb_language, pattern="^lang_(en|tl)$"))
+    app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
 
-    # Free-text handler — only acts when the admin is in broadcast mode
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
+    app.add_error_handler(error_handler)
+
+    # Give any lingering instance from the previous deploy time to die
+    logger.info("Startup grace: sleeping %ds before polling…", STARTUP_GRACE_SECONDS)
+    time.sleep(STARTUP_GRACE_SECONDS)
 
     logger.info("Starting bot (long polling)…")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,   # ignore messages queued while offline
+    )
 
 
 if __name__ == "__main__":
