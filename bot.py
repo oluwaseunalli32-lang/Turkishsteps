@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — paginated admin panel + full export.
-
-Fixes vs previous version:
-  * Admin panel paginated (20 users / page) — fixes "Message is too long"
-  * "Send full list" splits into <4096-char chunks
-  * Prev / Next / Refresh navigation
-  * Everything else identical.
+philisteps bot — global promo scheduler + paginated admin panel.
 """
 
 import asyncio
@@ -33,7 +27,7 @@ from telegram.ext import (
 # ─────────────────────────────────────────────────────────────────────────────
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
-    raise SystemExit("BOT_TOKEN env var not set on Render")
+    raise SystemExit("BOT_TOKEN env var not set")
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "8297728256"))
 ADMIN_IDS = {
@@ -46,14 +40,14 @@ REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
 
-BROADCAST_DELAY         = 0.3
-PROMO_INTERVAL_SECONDS  = 5 * 3600
-PROMO_START_DELAY       = 5 * 3600
-STARTUP_GRACE_SECONDS   = 20
-PH_TZ                   = timezone(timedelta(hours=8))
-
-ADMIN_PAGE_SIZE         = 20      # users per admin panel page
-TG_SAFE_CHUNK           = 3800    # safe payload size for "send full list"
+BROADCAST_DELAY = 0.3
+PROMO_INTERVAL_SECONDS = 5 * 3600
+PROMO_START_DELAY = 5 * 3600
+STARTUP_GRACE_SECONDS = 20
+PH_TZ = timezone(timedelta(hours=8))
+ADMIN_PAGE_SIZE = 20
+TG_SAFE_CHUNK = 3800
+GLOBAL_PROMO_JOB_NAME = "global_promo"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Logging
@@ -70,7 +64,6 @@ logger = logging.getLogger("philisteps")
 TEXTS = {
     "en": {
         "welcome": "👋 *Welcome!*\n\nYou're 1 click away to win 50,000 pesos.",
-        # ⚠️ WARNING — replace this before broadcasting to real users.
         "instructions": (
             "Deposit 100 pesos now. Then bet twice with just 1 peso. "
             "Wait for 5 seconds and bet with 1.5 pesos which will unlock "
@@ -112,10 +105,6 @@ def load_all_users() -> dict:
     return users
 
 
-def load_users() -> dict:
-    return load_all_users()
-
-
 def save_users(users: dict) -> None:
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
@@ -139,7 +128,6 @@ def register_user(context, user, is_admin=False):
         "name": (user.full_name or existing.get("name", "")).strip(),
         "lang": existing.get("lang", ""),
         "is_admin": existing.get("is_admin", False) or is_admin,
-        "auto_promo": existing.get("auto_promo", False),
     }
     save_users(users)
     return users[uid]
@@ -174,7 +162,7 @@ def language_keyboard():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin panel — paginated
+# Admin panel — paginated so it never exceeds Telegram's 4096-char limit
 # ─────────────────────────────────────────────────────────────────────────────
 def _format_user_line(i, uid, u):
     if u.get("username"):
@@ -204,8 +192,7 @@ def _build_admin_page(users, page):
     start = (page - 1) * ADMIN_PAGE_SIZE
     page_items = ordered[start:start + ADMIN_PAGE_SIZE]
 
-    header = f"👥 <strong>Total users: {total}</strong>  (page {page}/{total_pages})"
-    lines = [header]
+    lines = [f"👥 <strong>Total users: {total}</strong>  (page {page}/{total_pages})"]
     for i, (uid, u) in enumerate(page_items, start + 1):
         lines.append(_format_user_line(i, uid, u))
     text = "\n".join(lines)
@@ -224,20 +211,17 @@ def _build_admin_page(users, page):
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
     ])
     buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
-
     return text, InlineKeyboardMarkup(buttons)
 
 
-async def send_admin_panel(update: Update, context, page=1, edit=False):
+async def send_admin_panel(update, context, page=1, edit=False):
     try:
         users = get_users(context)
     except Exception as e:
-        logger.error("get_users() failed: %s", e, exc_info=e)
-        await context.bot.send_message(update.effective_chat.id, f"⚠️ Could not load users: {e}")
+        logger.error("get_users failed: %s", e, exc_info=e)
+        await context.bot.send_message(update.effective_chat.id, f"⚠️ {e}")
         return
-
     text, kb = _build_admin_page(users, page)
-
     if edit and update.callback_query:
         try:
             await update.callback_query.edit_message_text(
@@ -245,8 +229,7 @@ async def send_admin_panel(update: Update, context, page=1, edit=False):
             )
             return
         except Exception as e:
-            logger.warning("edit failed, sending new: %s", e)
-
+            logger.warning("edit failed: %s", e)
     if update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     else:
@@ -256,47 +239,39 @@ async def send_admin_panel(update: Update, context, page=1, edit=False):
 
 
 def _chunk_users(users):
-    """Split user list into <=TG_SAFE_CHUNK-char HTML chunks."""
-    chunks = []
-    current = []
-    current_len = 0
+    chunks, current, current_len = [], [], 0
     for i, (uid, u) in enumerate(_ordered(users), 1):
         line = _format_user_line(i, uid, u)
-        line_len = len(line) + 1
-        if current and current_len + line_len > TG_SAFE_CHUNK:
+        ll = len(line) + 1
+        if current and current_len + ll > TG_SAFE_CHUNK:
             chunks.append(current)
-            current = [line]
-            current_len = line_len
+            current, current_len = [line], ll
         else:
             current.append(line)
-            current_len += line_len
+            current_len += ll
     if current:
         chunks.append(current)
     return chunks
 
 
-async def send_full_list(update: Update, context):
+async def send_full_list(update, context):
     users = get_users(context)
     chunks = _chunk_users(users)
     chat_id = update.effective_chat.id
-    total_pages = len(chunks)
-
-    await context.bot.send_message(
-        chat_id,
-        f"📋 Sending full list — {len(users)} users in {total_pages} message(s)…",
-    )
+    total = len(chunks)
+    await context.bot.send_message(chat_id, f"📋 Sending {len(users)} users in {total} message(s)…")
     for i, lines in enumerate(chunks, 1):
-        header = f"<strong>Users — part {i}/{total_pages}</strong>\n\n"
+        header = f"<strong>Users — part {i}/{total}</strong>\n\n"
         try:
-            await context.bot.send_message(
-                chat_id, header + "\n".join(lines), parse_mode=ParseMode.HTML,
-            )
+            await context.bot.send_message(chat_id, header + "\n".join(lines), parse_mode=ParseMode.HTML)
         except Exception as e:
             logger.warning("chunk %d failed: %s", i, e)
         await asyncio.sleep(0.5)
 
 
 async def notify_admin_new_user(context, user):
+    if user.id in ADMIN_IDS:
+        return
     uname = f"@{user.username}" if user.username else "(no username)"
     name = user.full_name or "(no name)"
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -310,47 +285,46 @@ async def notify_admin_new_user(context, user):
     try:
         await context.bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML)
     except Exception as e:
-        logger.warning("Could not notify admin: %s", e)
+        logger.warning("admin notify failed: %s", e)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Promo scheduling
+# Global promo job — one job fires every 5h and messages all users at once
+# (matches the 5h cadence in the export: promos at :43:52 every 5 hours)
 # ─────────────────────────────────────────────────────────────────────────────
-def _cancel_promo_job(chat_id, job_queue):
-    for job in job_queue.get_jobs_by_name(f"promo_{chat_id}"):
-        job.schedule_removal()
-
-
-async def send_promo_message(context):
-    job = context.job
-    chat_id = job.chat_id
+async def send_global_promo(context):
     users = get_users(context)
-    user = users.get(str(chat_id))
-    if not user or not user.get("auto_promo"):
-        _cancel_promo_job(chat_id, context.job_queue)
-        return
-
-    idx_map = context.application.bot_data.setdefault("promo_index", {})
-    idx = idx_map.get(str(chat_id), 0)
+    idx = context.application.bot_data.get("promo_global_idx", 0)
     msg = PROMO_MESSAGES[idx % len(PROMO_MESSAGES)]
-    idx_map[str(chat_id)] = idx + 1
+    context.application.bot_data["promo_global_idx"] = idx + 1
 
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=msg, reply_markup=promo_keyboard())
-        logger.info("Promo #%d sent to %s", idx + 1, chat_id)
-    except Exception as e:
-        logger.warning("Promo to %s failed: %s — removing job", chat_id, e)
-        _cancel_promo_job(chat_id, context.job_queue)
+    sent = failed = 0
+    for uid in list(users.keys()):
+        try:
+            await context.bot.send_message(
+                chat_id=int(uid), text=msg, reply_markup=promo_keyboard(),
+            )
+            sent += 1
+        except Exception as e:
+            failed += 1
+            logger.info("promo to %s failed: %s", uid, e)
+        await asyncio.sleep(0.3)
+
+    logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
 
 
-def start_auto_promo(chat_id, job_queue):
-    _cancel_promo_job(chat_id, job_queue)
+def schedule_global_promo(job_queue):
+    for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
+        job.schedule_removal()
     job_queue.run_repeating(
-        send_promo_message,
+        send_global_promo,
         interval=PROMO_INTERVAL_SECONDS,
         first=PROMO_START_DELAY,
-        chat_id=chat_id,
-        name=f"promo_{chat_id}",
+        name=GLOBAL_PROMO_JOB_NAME,
+    )
+    logger.info(
+        "Global promo scheduled: first in %ds, then every %ds",
+        PROMO_START_DELAY, PROMO_INTERVAL_SECONDS,
     )
 
 
@@ -371,13 +345,7 @@ async def cmd_start(update: Update, context):
             parse_mode=ParseMode.MARKDOWN,
             reply_markup=language_keyboard(),
         )
-
-    await notify_admin_new_user(context, user)
-
-    users = get_users(context)
-    users[str(user.id)]["auto_promo"] = True
-    save_users(users)
-    start_auto_promo(user.id, context.job_queue)
+        await notify_admin_new_user(context, user)
 
 
 async def cb_language(update: Update, context):
@@ -399,7 +367,7 @@ async def cb_language(update: Update, context):
 async def cb_reminder_play(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.reply_text("Tap the button below to register 👇", reply_markup=promo_keyboard())
+    await q.message.reply_text("Tap below 👇", reply_markup=promo_keyboard())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -408,39 +376,27 @@ async def cb_reminder_play(update: Update, context):
 async def cmd_admin(update: Update, context):
     uid = update.effective_user.id
     logger.info("/admin from %s", uid)
-    try:
-        if not is_admin_user(uid, context):
-            logger.warning("/admin denied for %s (ADMIN_IDS=%s)", uid, sorted(ADMIN_IDS))
-            await update.message.reply_text(
-                f"⛔ Not authorised.\nYour ID: {uid}\nExpected: {sorted(ADMIN_IDS)}"
-            )
-            return
-        await send_admin_panel(update, context, page=1)
-    except Exception as e:
-        logger.error("/admin failed: %s", e, exc_info=e)
-        try:
-            await update.message.reply_text(f"⚠️ /admin error: {e}")
-        except Exception:
-            pass
+    if not is_admin_user(uid, context):
+        await update.message.reply_text(
+            f"⛔ Not authorised.\nYour ID: {uid}\nExpected: {sorted(ADMIN_IDS)}"
+        )
+        return
+    await send_admin_panel(update, context, page=1)
 
 
 async def cmd_whoami(update: Update, context):
     uid = update.effective_user.id
-    try:
-        users = get_users(context)
-        rec = users.get(str(uid), {})
-        text = (
-            f"Your Telegram ID: {uid}\n"
-            f"ADMIN_ID env value: {ADMIN_ID}\n"
-            f"ADMIN_IDS env value: {sorted(ADMIN_IDS)}\n"
-            f"In users file: {str(uid) in users}\n"
-            f"is_admin flag in file: {rec.get('is_admin')}\n"
-            f"is_admin_user() returns: {is_admin_user(uid, context)}\n"
-            f"Total users loaded: {len(users)}"
-        )
-        await update.message.reply_text(text)
-    except Exception as e:
-        await update.message.reply_text(f"whoami error: {e}")
+    users = get_users(context)
+    rec = users.get(str(uid), {})
+    await update.message.reply_text(
+        f"Your ID: {uid}\n"
+        f"ADMIN_ID: {ADMIN_ID}\n"
+        f"ADMIN_IDS: {sorted(ADMIN_IDS)}\n"
+        f"In file: {str(uid) in users}\n"
+        f"is_admin flag: {rec.get('is_admin')}\n"
+        f"is_admin_user(): {is_admin_user(uid, context)}\n"
+        f"Total users loaded: {len(users)}"
+    )
 
 
 async def cb_admin_page(update: Update, context):
@@ -484,9 +440,8 @@ async def cmd_broadcast(update: Update, context):
     context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
     await update.message.reply_text(
         "📢 <strong>Broadcast mode</strong>\n\n"
-        "Send me the message you want to broadcast to all users. "
-        "It can be text, photo, video, sticker, document, forwarded content, etc.\n\n"
-        "Type /cancel to abort.",
+        "Send the message you want to broadcast to all users. "
+        "/cancel to abort.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -515,7 +470,7 @@ async def handle_broadcast_payload(update: Update, context):
             delivered += 1
         except Exception as e:
             failed += 1
-            logger.info("Broadcast to %s failed: %s", uid, e)
+            logger.info("broadcast to %s failed: %s", uid, e)
         await asyncio.sleep(BROADCAST_DELAY)
 
     await update.message.reply_text(
@@ -533,12 +488,9 @@ async def handle_broadcast_payload(update: Update, context):
 async def error_handler(update, context):
     err = context.error
     if isinstance(err, Conflict):
-        logger.error(
-            "⚠️ CONFLICT: another instance is polling with the same token. "
-            "Go to render.com → confirm only ONE worker is running."
-        )
+        logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
     else:
-        logger.error("Update %s caused error %s", update, err, exc_info=err)
+        logger.error("Update %s error %s", update, err, exc_info=err)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -548,16 +500,7 @@ async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
-
-    rearmed = 0
-    for uid, u in users.items():
-        if u.get("auto_promo"):
-            try:
-                start_auto_promo(int(uid), app.job_queue)
-                rearmed += 1
-            except Exception as e:
-                logger.warning("Could not re-arm promo for %s: %s", uid, e)
-    logger.info("Re-armed promo jobs for %d users", rearmed)
+    schedule_global_promo(app.job_queue)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -579,17 +522,15 @@ def main():
     app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
     app.add_handler(CallbackQueryHandler(cb_language, pattern=r"^lang_(en|tl)$"))
     app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern=r"^reminder_play$"))
-
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
     app.add_error_handler(error_handler)
 
-    logger.info("Startup grace: sleeping %ds before polling…", STARTUP_GRACE_SECONDS)
+    logger.info("Startup grace: sleeping %ds", STARTUP_GRACE_SECONDS)
     time.sleep(STARTUP_GRACE_SECONDS)
 
     logger.info("Starting bot (long polling)…")
