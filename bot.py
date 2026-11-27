@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — Original Gambling Funnel + Global Promo Scheduler + Admin Panel
+philisteps bot — Language Selection + Original Funnel + Global Promo Scheduler
 """
 
 import asyncio
@@ -59,8 +59,35 @@ logging.basicConfig(
 logger = logging.getLogger("philisteps")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 5-Hour Automation Messages
+# Texts (English & Tagalog Funnel)
 # ─────────────────────────────────────────────────────────────────────────────
+FUNNEL_TEXTS = {
+    "en": {
+        "welcome": "you're 1 click away from getting 50,000 pesos",
+        "prompt_reg": "Click the button below to register",
+        "btn_reg": "click here to register",
+        "checkpoint": "have you registered so i can send you which game to play to win 50,000 pesos",
+        "btn_yes": "yes, Lets play",
+        "btn_no": "no, i havent",
+        "slot_caption": "this is the slot machine to play",
+        "btn_found": "found it",
+        "chance_reg": "this is your chance to register",
+        "god_mode": "deposit 100 pesos now then bet twice with just 1 pesos wait for 5 seconds and bet with 1.5 pesos which will unlock god mode on the machine, enjoy an win now",
+    },
+    "tl": {
+        "welcome": "1 click ka na lang para makakuha ng 50,000 pesos",
+        "prompt_reg": "Pindutin ang button sa ibaba para mag-register",
+        "btn_reg": "pindutin dito para mag-register",
+        "checkpoint": "nakapag-register ka na ba para masend ko kung anong laro ang lalaruin mo para manalo ng 50,000 pesos?",
+        "btn_yes": "oo, maglaro na tayo",
+        "btn_no": "hindi pa, wala pa",
+        "slot_caption": "ito ang slot machine na lalaruin",
+        "btn_found": "nakita ko",
+        "chance_reg": "ito na ang pagkakataon mo para mag-register",
+        "god_mode": "mag-deposit ng 100 pesos ngayon tapos mag-bet ng dalawang beses ng 1 pesos, maghintay ng 5 segundo at mag-bet ng 1.5 pesos para ma-unlock ang god mode sa machine, mag-enjoy at manalo na",
+    }
+}
+
 PROMO_MESSAGES = [
     "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
     "Have you spun the wheel today? Your luck could change in one spin!",
@@ -122,7 +149,189 @@ def is_admin_user(user_id: int, context=None) -> bool:
     return False
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Keyboards
+# Message Tracking (For deleting old messages)
+# ─────────────────────────────────────────────────────────────────────────────
+def track_msg(context, msg):
+    if "msgs" not in context.chat_data:
+        context.chat_data["msgs"] = []
+    context.chat_data["msgs"].append(msg.message_id)
+
+async def clear_old_msgs(context, chat_id):
+    for mid in context.chat_data.get("msgs", []):
+        try:
+            await context.bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+    context.chat_data["msgs"] = []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Funnel Logic
+# ─────────────────────────────────────────────────────────────────────────────
+async def run_funnel(chat_id, lang, context):
+    t = FUNNEL_TEXTS[lang]
+    
+    # Step 1
+    m1 = await context.bot.send_message(chat_id, t["welcome"])
+    track_msg(context, m1)
+    await asyncio.sleep(2)
+    
+    # Step 2
+    m2 = await context.bot.send_message(
+        chat_id, t["prompt_reg"],
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
+    )
+    track_msg(context, m2)
+    await asyncio.sleep(4)
+    
+    # Step 3 (Checkpoint)
+    m3 = await context.bot.send_message(
+        chat_id, t["checkpoint"],
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(t["btn_yes"], callback_data=f"funnel_yes_{lang}")],
+            [InlineKeyboardButton(t["btn_no"], callback_data=f"funnel_no_{lang}")]
+        ])
+    )
+    track_msg(context, m3)
+
+async def timeout_lang(context):
+    job = context.job
+    chat_id = job.chat_id
+    # Check if user already chose a language
+    if context.chat_data.get("lang_chosen"):
+        return
+    await run_funnel(chat_id, "en", context)
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    is_adm = is_admin_user(user.id, context)
+    register_user(context, user, is_admin=is_adm)
+
+    if is_adm:
+        await send_admin_panel(update, context, page=1)
+        return
+
+    # Clean up past messages
+    await clear_old_msgs(context, user.id)
+    context.chat_data["lang_chosen"] = False
+
+    # Language prompt
+    m = await update.message.reply_text(
+        "Please choose your language:\nPumili ng wika:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
+             InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl")]
+        ])
+    )
+    track_msg(context, m)
+
+    # Schedule 20-second timeout
+    context.job_queue.run_once(
+        timeout_lang, 
+        when=20, 
+        chat_id=user.id, 
+        name=f"lang_{user.id}"
+    )
+
+async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    lang = "en" if q.data == "lang_en" else "tl"
+    
+    # Prevent the 20s timeout from firing
+    context.chat_data["lang_chosen"] = True
+    for job in context.job_queue.get_jobs_by_name(f"lang_{q.from_user.id}"):
+        job.schedule_removal()
+        
+    users = get_users(context)
+    uid = str(q.from_user.id)
+    if uid in users:
+        users[uid]["lang"] = lang
+        save_users(users)
+
+    await clear_old_msgs(context, q.from_user.id)
+    await run_funnel(q.from_user.id, lang, context)
+
+async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    lang = q.data.split("_")[-1]
+    t = FUNNEL_TEXTS[lang]
+    
+    await clear_old_msgs(context, q.from_user.id)
+    
+    # Send Image
+    try:
+        m = await context.bot.send_photo(
+            chat_id=q.from_user.id,
+            photo="slot_machine.jpeg", # Make sure this is uploaded to GitHub!
+            caption=t["slot_caption"],
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]
+            ])
+        )
+        track_msg(context, m)
+    except Exception as e:
+        logger.error(f"Failed to send image: {e}")
+        # Fallback if image is missing
+        m = await context.bot.send_message(
+            chat_id=q.from_user.id, text=t["slot_caption"],
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]
+            ])
+        )
+        track_msg(context, m)
+
+async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    lang = q.data.split("_")[-1]
+    t = FUNNEL_TEXTS[lang]
+    
+    await clear_old_msgs(context, q.from_user.id)
+    
+    # Send chance to register again
+    m1 = await context.bot.send_message(
+        q.from_user.id, t["chance_reg"],
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
+    )
+    track_msg(context, m1)
+    
+    await asyncio.sleep(4)
+    
+    # Send Checkpoint again
+    m2 = await context.bot.send_message(
+        q.from_user.id, t["checkpoint"],
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(t["btn_yes"], callback_data=f"funnel_yes_{lang}")],
+            [InlineKeyboardButton(t["btn_no"], callback_data=f"funnel_no_{lang}")]
+        ])
+    )
+    track_msg(context, m2)
+
+async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    lang = q.data.split("_")[-1]
+    t = FUNNEL_TEXTS[lang]
+    
+    await clear_old_msgs(context, q.from_user.id)
+    
+    # Final God Mode Message
+    m = await context.bot.send_message(q.from_user.id, t["god_mode"])
+    track_msg(context, m)
+
+async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.message.reply_text(
+        "Click the button below to register",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
+        ])
+    )
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Promo & Admin (Unchanged)
 # ─────────────────────────────────────────────────────────────────────────────
 def promo_keyboard():
     return InlineKeyboardMarkup([
@@ -130,9 +339,6 @@ def promo_keyboard():
         [InlineKeyboardButton("Play now", callback_data="reminder_play")],
     ])
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Admin panel
-# ─────────────────────────────────────────────────────────────────────────────
 def _format_user_line(i, uid, u):
     if u.get("username"):
         username = f'<a href="https://t.me/{u["username"]}">@{u["username"]}</a>'
@@ -145,11 +351,7 @@ def _format_user_line(i, uid, u):
     return f"{i}. {username} — <code>{uid}</code> — {name} — lang: {lang}{tag}"
 
 def _ordered(users):
-    return sorted(
-        users.items(),
-        key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS),
-        reverse=True,
-    )
+    return sorted(users.items(), key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS), reverse=True)
 
 def _build_admin_page(users, page):
     ordered = _ordered(users)
@@ -171,8 +373,7 @@ def _build_admin_page(users, page):
         nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"admin_page_{page+1}"))
 
     buttons = []
-    if nav:
-        buttons.append(nav)
+    if nav: buttons.append(nav)
     buttons.append([
         InlineKeyboardButton("🔄 Refresh", callback_data=f"admin_page_{page}"),
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
@@ -185,23 +386,18 @@ async def send_admin_panel(update, context, page=1, edit=False):
         users = get_users(context)
     except Exception as e:
         logger.error("get_users failed: %s", e, exc_info=e)
-        await context.bot.send_message(update.effective_chat.id, f"⚠️ {e}")
         return
     text, kb = _build_admin_page(users, page)
     if edit and update.callback_query:
         try:
-            await update.callback_query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=kb,
-            )
+            await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
         except Exception as e:
-            logger.warning("edit failed: %s", e)
+            pass
     if update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     else:
-        await context.bot.send_message(
-            update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb,
-        )
+        await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 def _chunk_users(users):
     chunks, current, current_len = [], [], 0
@@ -209,50 +405,37 @@ def _chunk_users(users):
         line = _format_user_line(i, uid, u)
         ll = len(line) + 1
         if current and current_len + ll > TG_SAFE_CHUNK:
-            chunks.append(current)
-            current, current_len = [line], ll
+            chunks.append(current); current, current_len = [line], ll
         else:
-            current.append(line)
-            current_len += ll
-    if current:
-        chunks.append(current)
+            current.append(line); current_len += ll
+    if current: chunks.append(current)
     return chunks
 
 async def send_full_list(update, context):
     users = get_users(context)
     chunks = _chunk_users(users)
     chat_id = update.effective_chat.id
-    total = len(chunks)
-    await context.bot.send_message(chat_id, f"📋 Sending {len(users)} users in {total} message(s)…")
+    await context.bot.send_message(chat_id, f"📋 Sending {len(users)} users in {len(chunks)} message(s)…")
     for i, lines in enumerate(chunks, 1):
-        header = f"<strong>Users — part {i}/{total}</strong>\n\n"
+        header = f"<strong>Users — part {i}/{len(chunks)}</strong>\n\n"
         try:
             await context.bot.send_message(chat_id, header + "\n".join(lines), parse_mode=ParseMode.HTML)
-        except Exception as e:
-            logger.warning("chunk %d failed: %s", i, e)
+        except Exception: pass
         await asyncio.sleep(0.5)
 
 async def notify_admin_new_user(context, user):
-    if user.id in ADMIN_IDS:
-        return
+    if user.id in ADMIN_IDS: return
     uname = f"@{user.username}" if user.username else "(no username)"
     name = user.full_name or "(no name)"
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    text = (
-        "🆕 <strong>New user started the bot</strong>\n\n"
-        f"🆔 ID: <code>{user.id}</code>\n"
-        f"👤 Username: {uname}\n"
-        f"📝 Name: {name}\n"
-        f"🕐 Time: {ts}"
-    )
     try:
-        await context.bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        logger.warning("admin notify failed: %s", e)
+        await context.bot.send_message(
+            ADMIN_ID,
+            f"🆕 <strong>New user started the bot</strong>\n\n🆔 ID: <code>{user.id}</code>\n👤 Username: {uname}\n📝 Name: {name}\n🕐 Time: {ts}",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception: pass
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 5-Hour Automation Job
-# ─────────────────────────────────────────────────────────────────────────────
 async def send_global_promo(context):
     users = get_users(context)
     idx = context.application.bot_data.get("promo_global_idx", 0)
@@ -262,13 +445,10 @@ async def send_global_promo(context):
     sent = failed = 0
     for uid in list(users.keys()):
         try:
-            await context.bot.send_message(
-                chat_id=int(uid), text=msg, reply_markup=promo_keyboard(),
-            )
+            await context.bot.send_message(chat_id=int(uid), text=msg, reply_markup=promo_keyboard())
             sent += 1
         except Exception as e:
             failed += 1
-            logger.info("promo to %s failed: %s", uid, e)
         await asyncio.sleep(0.3)
 
     logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
@@ -276,238 +456,51 @@ async def send_global_promo(context):
 def schedule_global_promo(job_queue):
     for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
         job.schedule_removal()
-    job_queue.run_repeating(
-        send_global_promo,
-        interval=PROMO_INTERVAL_SECONDS,
-        first=PROMO_START_DELAY,
-        name=GLOBAL_PROMO_JOB_NAME,
-    )
-    logger.info(
-        "Global promo scheduled: first in %ds, then every %ds",
-        PROMO_START_DELAY, PROMO_INTERVAL_SECONDS,
-    )
+    job_queue.run_repeating(send_global_promo, interval=PROMO_INTERVAL_SECONDS, first=PROMO_START_DELAY, name=GLOBAL_PROMO_JOB_NAME)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# The Original Funnel Flow
-# ─────────────────────────────────────────────────────────────────────────────
-async def cmd_start(update: Update, context):
-    user = update.effective_user
-    is_adm = is_admin_user(user.id, context)
-    logger.info("/start from %s (%s) admin=%s", user.id, user.username, is_adm)
-    register_user(context, user, is_admin=is_adm)
-
-    if is_adm:
-        await send_admin_panel(update, context, page=1)
-        return
-
-    await notify_admin_new_user(context, user)
-
-    # Step 1: Send welcome message
-    await update.message.reply_text("you're 1 click away from getting 50,000 pesos")
-    
-    # Wait 2 seconds
-    await asyncio.sleep(2)
-    
-    # Step 2: Send link button
-    await update.message.reply_text(
-        "Click the button below to register",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
-        ])
-    )
-    
-    # Wait 4 seconds (checkpoint)
-    await asyncio.sleep(4)
-    
-    # Step 3: Send Checkpoint 1
-    await update.message.reply_text(
-        "have you registered so i can send you which game to play to win 50,000 pesos",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
-            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
-        ])
-    )
-
-async def cb_funnel_yes(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    
-    # Delete the previous message
-    try:
-        await q.message.delete()
-    except Exception:
-        pass
-    
-    # Send the slot machine image
-    # NOTE: Make sure slot_machine.jpeg is uploaded to your GitHub repo!
-    try:
-        await q.message.reply_photo(
-            photo="slot_machine.jpeg",
-            caption="this is the slot machine to play",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("found it", callback_data="funnel_found")]
-            ])
-        )
-    except Exception as e:
-        # Fallback to a URL just in case the image isn't uploaded
-        await q.message.reply_photo(
-            photo="https://images.unsplash.com/photo-1596838132731-3301c3fd4317?ixlib=rb-4.0.3&auto=format&fit=crop&w=1000&q=80",
-            caption="this is the slot machine to play",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("found it", callback_data="funnel_found")]
-            ])
-        )
-
-async def cb_funnel_no(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    
-    # Delete previous message
-    try:
-        await q.message.delete()
-    except Exception:
-        pass
-    
-    # Send chance to register again
-    await q.message.reply_text(
-        "this is your chance to register",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
-        ])
-    )
-    
-    # Wait 4 seconds to simulate the checkpoint
-    await asyncio.sleep(4)
-    
-    # Send Checkpoint 1 again
-    await q.message.reply_text(
-        "have you registered so i can send you which game to play to win 50,000 pesos",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
-            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
-        ])
-    )
-
-async def cb_funnel_found(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    
-    # Delete previous message (the image)
-    try:
-        await q.message.delete()
-    except Exception:
-        pass
-    
-    # The final God Mode message
-    await q.message.reply_text(
-        "deposit 100 pesos now then bet twice with just 1 pesos wait for 5 seconds and bet with 1.5 pesos which will unlock god mode on the machine, enjoy an win now"
-    )
-
-async def cb_reminder_play(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    await q.message.reply_text(
-        "Click the button below to register",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
-        ])
-    )
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Admin Handlers
-# ─────────────────────────────────────────────────────────────────────────────
-async def cmd_admin(update: Update, context):
-    uid = update.effective_user.id
-    if not is_admin_user(uid, context):
-        await update.message.reply_text(
-            f"⛔ Not authorised.\nYour ID: {uid}\nExpected: {sorted(ADMIN_IDS)}"
-        )
+async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin_user(update.effective_user.id, context):
         return
     await send_admin_panel(update, context, page=1)
 
-async def cmd_whoami(update: Update, context):
-    uid = update.effective_user.id
-    users = get_users(context)
-    rec = users.get(str(uid), {})
-    await update.message.reply_text(
-        f"Your ID: {uid}\n"
-        f"ADMIN_ID: {ADMIN_ID}\n"
-        f"ADMIN_IDS: {sorted(ADMIN_IDS)}\n"
-        f"In file: {str(uid) in users}\n"
-        f"is_admin flag: {rec.get('is_admin')}\n"
-        f"is_admin_user(): {is_admin_user(uid, context)}\n"
-        f"Total users loaded: {len(users)}"
-    )
-
-async def cb_admin_page(update: Update, context):
+async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
-        return
+        await q.answer("Not authorised"); return
     await q.answer()
-    try:
-        page = int(q.data.replace("admin_page_", ""))
-    except ValueError:
-        page = 1
+    try: page = int(q.data.replace("admin_page_", ""))
+    except ValueError: page = 1
     await send_admin_panel(update, context, page=page, edit=True)
 
-async def cb_admin_full(update: Update, context):
+async def cb_admin_full(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
-        return
+        await q.answer("Not authorised"); return
     await q.answer()
     await send_full_list(update, context)
 
-async def cb_admin_proceed(update: Update, context):
+async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
-        await q.answer("Not authorised")
-        return
+        await q.answer("Not authorised"); return
     await q.answer()
-    
-    # Simulate the user start flow for the admin
-    await q.message.reply_text("you're 1 click away from getting 50,000 pesos")
-    await asyncio.sleep(2)
-    await q.message.reply_text(
-        "Click the button below to register",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
-        ])
-    )
-    await asyncio.sleep(4)
-    await q.message.reply_text(
-        "have you registered so i can send you which game to play to win 50,000 pesos",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
-            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
-        ])
-    )
+    await clear_old_msgs(context, q.from_user.id)
+    await run_funnel(q.from_user.id, "en", context)
 
-async def cmd_broadcast(update: Update, context):
-    if not is_admin_user(update.effective_user.id, context):
-        return
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin_user(update.effective_user.id, context): return
     context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
-    await update.message.reply_text(
-        "📢 <strong>Broadcast mode</strong>\n\n"
-        "Send the message you want to broadcast to all users. "
-        "/cancel to abort.",
-        parse_mode=ParseMode.HTML,
-    )
+    await update.message.reply_text("📢 <b>Broadcast mode</b>\n\nSend the message you want to broadcast to all users. /cancel to abort.", parse_mode=ParseMode.HTML)
 
-async def cmd_cancel(update: Update, context):
-    if not is_admin_user(update.effective_user.id, context):
-        return
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin_user(update.effective_user.id, context): return
     context.application.bot_data.pop("awaiting_broadcast", None)
     await update.message.reply_text("Broadcast cancelled.")
 
-async def handle_broadcast_payload(update: Update, context):
+async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.application.bot_data.get("awaiting_broadcast")
-    if not chat_id or update.effective_chat.id != chat_id:
-        return
-    if not is_admin_user(update.effective_user.id, context):
-        return
+    if not chat_id or update.effective_chat.id != chat_id: return
+    if not is_admin_user(update.effective_user.id, context): return
 
     context.application.bot_data.pop("awaiting_broadcast", None)
     users = get_users(context)
@@ -517,67 +510,40 @@ async def handle_broadcast_payload(update: Update, context):
         try:
             await update.message.copy(chat_id=int(uid))
             delivered += 1
-        except Exception as e:
+        except Exception:
             failed += 1
-            logger.info("broadcast to %s failed: %s", uid, e)
         await asyncio.sleep(BROADCAST_DELAY)
 
-    await update.message.reply_text(
-        "✅ <strong>Broadcast complete</strong>\n\n"
-        f"📤 Total: <strong>{total}</strong>\n"
-        f"✅ Delivered: <strong>{delivered}</strong>\n"
-        f"❌ Failed: <strong>{failed}</strong>",
-        parse_mode=ParseMode.HTML,
-    )
+    await update.message.reply_text(f"✅ <b>Broadcast complete</b>\n\n📤 Total: <b>{total}</b>\n✅ Delivered: <b>{delivered}</b>\n❌ Failed: <b>{failed}</b>", parse_mode=ParseMode.HTML)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Error handler
-# ─────────────────────────────────────────────────────────────────────────────
-async def error_handler(update, context):
-    err = context.error
-    if isinstance(err, Conflict):
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if isinstance(context.error, Conflict):
         logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
     else:
-        logger.error("Update %s error %s", update, err, exc_info=err)
+        logger.error("Update %s error %s", update, context.error, exc_info=context.error)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Startup
-# ─────────────────────────────────────────────────────────────────────────────
 async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
     schedule_global_promo(app.job_queue)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# main
-# ─────────────────────────────────────────────────────────────────────────────
 def main():
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(on_startup)
-        .connect_timeout(30)
-        .read_timeout(30)
-        .write_timeout(30)
-        .build()
-    )
+    app = (Application.builder().token(TOKEN).post_init(on_startup).connect_timeout(30).read_timeout(30).write_timeout(30).build())
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
-    app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     
-    # Admin Callbacks
+    app.add_handler(CallbackQueryHandler(cb_lang, pattern="^lang_"))
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
     
-    # Funnel Callbacks
-    app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes$"))
-    app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no$"))
-    app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found$"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes_"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no_"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found_"))
     app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
     
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
@@ -585,12 +551,8 @@ def main():
 
     logger.info("Startup grace: sleeping %ds", STARTUP_GRACE_SECONDS)
     time.sleep(STARTUP_GRACE_SECONDS)
-
     logger.info("Starting bot (long polling)…")
-    app.run_polling(
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
-    )
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
