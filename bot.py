@@ -59,7 +59,7 @@ logging.basicConfig(
 logger = logging.getLogger("philisteps")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Promo Messages (The 5-Hour Automation)
+# 5-Hour Automation Messages
 # ─────────────────────────────────────────────────────────────────────────────
 PROMO_MESSAGES = [
     "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
@@ -86,7 +86,6 @@ def load_all_users() -> dict:
             logger.warning("Could not read %s: %s", path, e)
     return users
 
-
 def save_users(users: dict) -> None:
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
@@ -94,12 +93,10 @@ def save_users(users: dict) -> None:
     except Exception as e:
         logger.warning("Could not write %s: %s", USERS_FILE, e)
 
-
 def get_users(context) -> dict:
     if "users" not in context.application.bot_data:
         context.application.bot_data["users"] = load_all_users()
     return context.application.bot_data["users"]
-
 
 def register_user(context, user, is_admin=False):
     users = get_users(context)
@@ -114,7 +111,6 @@ def register_user(context, user, is_admin=False):
     save_users(users)
     return users[uid]
 
-
 def is_admin_user(user_id: int, context=None) -> bool:
     if user_id in ADMIN_IDS:
         return True
@@ -125,7 +121,6 @@ def is_admin_user(user_id: int, context=None) -> bool:
             return True
     return False
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Keyboards
 # ─────────────────────────────────────────────────────────────────────────────
@@ -134,7 +129,6 @@ def promo_keyboard():
         [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
         [InlineKeyboardButton("Play now", callback_data="reminder_play")],
     ])
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Admin panel
@@ -150,14 +144,12 @@ def _format_user_line(i, uid, u):
     tag = " [ADMIN]" if is_adm else ""
     return f"{i}. {username} — <code>{uid}</code> — {name} — lang: {lang}{tag}"
 
-
 def _ordered(users):
     return sorted(
         users.items(),
         key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS),
         reverse=True,
     )
-
 
 def _build_admin_page(users, page):
     ordered = _ordered(users)
@@ -188,7 +180,6 @@ def _build_admin_page(users, page):
     buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
     return text, InlineKeyboardMarkup(buttons)
 
-
 async def send_admin_panel(update, context, page=1, edit=False):
     try:
         users = get_users(context)
@@ -212,7 +203,6 @@ async def send_admin_panel(update, context, page=1, edit=False):
             update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb,
         )
 
-
 def _chunk_users(users):
     chunks, current, current_len = [], [], 0
     for i, (uid, u) in enumerate(_ordered(users), 1):
@@ -228,7 +218,6 @@ def _chunk_users(users):
         chunks.append(current)
     return chunks
 
-
 async def send_full_list(update, context):
     users = get_users(context)
     chunks = _chunk_users(users)
@@ -242,7 +231,6 @@ async def send_full_list(update, context):
         except Exception as e:
             logger.warning("chunk %d failed: %s", i, e)
         await asyncio.sleep(0.5)
-
 
 async def notify_admin_new_user(context, user):
     if user.id in ADMIN_IDS:
@@ -262,9 +250,8 @@ async def notify_admin_new_user(context, user):
     except Exception as e:
         logger.warning("admin notify failed: %s", e)
 
-
 # ─────────────────────────────────────────────────────────────────────────────
-# Global promo job
+# 5-Hour Automation Job
 # ─────────────────────────────────────────────────────────────────────────────
 async def send_global_promo(context):
     users = get_users(context)
@@ -286,7 +273,6 @@ async def send_global_promo(context):
 
     logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
 
-
 def schedule_global_promo(job_queue):
     for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
         job.schedule_removal()
@@ -301,9 +287,8 @@ def schedule_global_promo(job_queue):
         PROMO_START_DELAY, PROMO_INTERVAL_SECONDS,
     )
 
-
 # ─────────────────────────────────────────────────────────────────────────────
-# User handlers (The Original Funnel)
+# The Original Funnel Flow
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context):
     user = update.effective_user
@@ -323,34 +308,19 @@ async def cmd_start(update: Update, context):
     # Wait 2 seconds
     await asyncio.sleep(2)
     
-    # Step 2: Send button with link to register
-    msg2 = await update.message.reply_text(
-        "Tap below to register:",
+    # Step 2: Send link button
+    await update.message.reply_text(
+        "Click the button below to register",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("Click here", callback_data="funnel_link")]
-        ])
-    )
-
-async def cb_funnel_link(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    
-    # Delete the previous message
-    await q.message.delete()
-    
-    # Step 3: Send the actual link
-    await q.message.reply_text(
-        "Click below to go to the website:",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("Click here to register", url=REGISTER_URL)]
+            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
         ])
     )
     
-    # Wait 4 seconds (simulating checking if they clicked)
+    # Wait 4 seconds (checkpoint)
     await asyncio.sleep(4)
     
-    # Step 4: Send the checkpoint message
-    await q.message.reply_text(
+    # Step 3: Send Checkpoint 1
+    await update.message.reply_text(
         "have you registered so i can send you which game to play to win 50,000 pesos",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
@@ -361,56 +331,91 @@ async def cb_funnel_link(update: Update, context):
 async def cb_funnel_yes(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.delete()
     
-    # Step 5: Show the slot machine image
-    # (Using a generic slot machine placeholder image)
-    await q.message.reply_photo(
-        photo="https://images.unsplash.com/photo-1596838132731-3301c3fd4317?ixlib=rb-4.0.3&auto=format&fit=crop&w=1000&q=80",
-        caption="this is the slot machine to play",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("found it", callback_data="funnel_found")]
-        ])
-    )
+    # Delete the previous message
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    
+    # Send the slot machine image
+    # NOTE: Make sure slot_machine.jpeg is uploaded to your GitHub repo!
+    try:
+        await q.message.reply_photo(
+            photo="slot_machine.jpeg",
+            caption="this is the slot machine to play",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("found it", callback_data="funnel_found")]
+            ])
+        )
+    except Exception as e:
+        # Fallback to a URL just in case the image isn't uploaded
+        await q.message.reply_photo(
+            photo="https://images.unsplash.com/photo-1596838132731-3301c3fd4317?ixlib=rb-4.0.3&auto=format&fit=crop&w=1000&q=80",
+            caption="this is the slot machine to play",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("found it", callback_data="funnel_found")]
+            ])
+        )
 
 async def cb_funnel_no(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.delete()
     
-    # Step 5 (Alt): Send chance to register again
+    # Delete previous message
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    
+    # Send chance to register again
     await q.message.reply_text(
         "this is your chance to register",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
-            [InlineKeyboardButton("I have registered", callback_data="funnel_link")]
+            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
+        ])
+    )
+    
+    # Wait 4 seconds to simulate the checkpoint
+    await asyncio.sleep(4)
+    
+    # Send Checkpoint 1 again
+    await q.message.reply_text(
+        "have you registered so i can send you which game to play to win 50,000 pesos",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
+            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
         ])
     )
 
 async def cb_funnel_found(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.delete()
     
-    # Step 6: The final God Mode message
+    # Delete previous message (the image)
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    
+    # The final God Mode message
     await q.message.reply_text(
         "deposit 100 pesos now then bet twice with just 1 pesos wait for 5 seconds and bet with 1.5 pesos which will unlock god mode on the machine, enjoy an win now"
     )
 
-# Broadcast trigger from the 5-hour message
 async def cb_reminder_play(update: Update, context):
     q = update.callback_query
     await q.answer()
     await q.message.reply_text(
-        "Click below to register:",
+        "Click the button below to register",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("Click here", url=REGISTER_URL)]
+            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
         ])
     )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin handlers
+# Admin Handlers
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_admin(update: Update, context):
     uid = update.effective_user.id
@@ -420,7 +425,6 @@ async def cmd_admin(update: Update, context):
         )
         return
     await send_admin_panel(update, context, page=1)
-
 
 async def cmd_whoami(update: Update, context):
     uid = update.effective_user.id
@@ -436,7 +440,6 @@ async def cmd_whoami(update: Update, context):
         f"Total users loaded: {len(users)}"
     )
 
-
 async def cb_admin_page(update: Update, context):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
@@ -449,7 +452,6 @@ async def cb_admin_page(update: Update, context):
         page = 1
     await send_admin_panel(update, context, page=page, edit=True)
 
-
 async def cb_admin_full(update: Update, context):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
@@ -458,22 +460,30 @@ async def cb_admin_full(update: Update, context):
     await q.answer()
     await send_full_list(update, context)
 
-
 async def cb_admin_proceed(update: Update, context):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
         await q.answer("Not authorised")
         return
     await q.answer()
+    
+    # Simulate the user start flow for the admin
     await q.message.reply_text("you're 1 click away from getting 50,000 pesos")
     await asyncio.sleep(2)
     await q.message.reply_text(
-        "Tap below to register:",
+        "Click the button below to register",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("Click here", callback_data="funnel_link")]
+            [InlineKeyboardButton("click here to register", url=REGISTER_URL)]
         ])
     )
-
+    await asyncio.sleep(4)
+    await q.message.reply_text(
+        "have you registered so i can send you which game to play to win 50,000 pesos",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
+            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
+        ])
+    )
 
 async def cmd_broadcast(update: Update, context):
     if not is_admin_user(update.effective_user.id, context):
@@ -486,13 +496,11 @@ async def cmd_broadcast(update: Update, context):
         parse_mode=ParseMode.HTML,
     )
 
-
 async def cmd_cancel(update: Update, context):
     if not is_admin_user(update.effective_user.id, context):
         return
     context.application.bot_data.pop("awaiting_broadcast", None)
     await update.message.reply_text("Broadcast cancelled.")
-
 
 async def handle_broadcast_payload(update: Update, context):
     chat_id = context.application.bot_data.get("awaiting_broadcast")
@@ -522,7 +530,6 @@ async def handle_broadcast_payload(update: Update, context):
         parse_mode=ParseMode.HTML,
     )
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Error handler
 # ─────────────────────────────────────────────────────────────────────────────
@@ -533,7 +540,6 @@ async def error_handler(update, context):
     else:
         logger.error("Update %s error %s", update, err, exc_info=err)
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Startup
 # ─────────────────────────────────────────────────────────────────────────────
@@ -542,7 +548,6 @@ async def on_startup(app: Application):
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
     schedule_global_promo(app.job_queue)
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # main
@@ -569,8 +574,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
     
-    # Original Funnel Callbacks
-    app.add_handler(CallbackQueryHandler(cb_funnel_link, pattern="^funnel_link$"))
+    # Funnel Callbacks
     app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes$"))
     app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no$"))
     app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found$"))
@@ -587,7 +591,6 @@ def main():
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
     )
-
 
 if __name__ == "__main__":
     main()
