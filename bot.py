@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — global promo scheduler + paginated admin panel.
+philisteps bot — Original Gambling Funnel + Global Promo Scheduler + Admin Panel
 """
 
 import asyncio
@@ -59,26 +59,8 @@ logging.basicConfig(
 logger = logging.getLogger("philisteps")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Texts
+# Promo Messages (The 5-Hour Automation)
 # ─────────────────────────────────────────────────────────────────────────────
-TEXTS = {
-    "en": {
-        "welcome": "👋 *Welcome!*\n\nYou're 1 click away to win 50,000 pesos.",
-        "instructions": (
-            "Deposit 100 pesos now. Then bet twice with just 1 peso. "
-            "Wait for 5 seconds and bet with 1.5 pesos which will unlock "
-            "god mode on the machine."
-        ),
-    },
-    "tl": {
-        "welcome": "👋 *Maligayang pagdating!*\n\nIsang click na lang para manalo ng 50,000 pesos.",
-        "instructions": (
-            "Mag-deposit ng 100 pesos ngayon. Mag-bet ng 1.5 pesos para "
-            "ma-unlock ang god mode sa machine."
-        ),
-    },
-}
-
 PROMO_MESSAGES = [
     "Have you registered yet? It only takes a minute to unlock your 50,000 pesos shot!",
     "Have you spun the wheel today? Your luck could change in one spin!",
@@ -154,15 +136,8 @@ def promo_keyboard():
     ])
 
 
-def language_keyboard():
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
-        InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl"),
-    ]])
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# Admin panel — paginated so it never exceeds Telegram's 4096-char limit
+# Admin panel
 # ─────────────────────────────────────────────────────────────────────────────
 def _format_user_line(i, uid, u):
     if u.get("username"):
@@ -289,8 +264,7 @@ async def notify_admin_new_user(context, user):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Global promo job — one job fires every 5h and messages all users at once
-# (matches the 5h cadence in the export: promos at :43:52 every 5 hours)
+# Global promo job
 # ─────────────────────────────────────────────────────────────────────────────
 async def send_global_promo(context):
     users = get_users(context)
@@ -329,7 +303,7 @@ def schedule_global_promo(job_queue):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User handlers
+# User handlers (The Original Funnel)
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context):
     user = update.effective_user
@@ -339,35 +313,100 @@ async def cmd_start(update: Update, context):
 
     if is_adm:
         await send_admin_panel(update, context, page=1)
-    else:
-        await update.message.reply_text(
-            TEXTS["en"]["welcome"],
-            parse_mode=ParseMode.MARKDOWN,
-            reply_markup=language_keyboard(),
-        )
-        await notify_admin_new_user(context, user)
+        return
 
+    await notify_admin_new_user(context, user)
 
-async def cb_language(update: Update, context):
-    q = update.callback_query
-    await q.answer()
-    lang = "en" if q.data == "lang_en" else "tl"
-    users = get_users(context)
-    uid = str(q.from_user.id)
-    if uid in users:
-        users[uid]["lang"] = lang
-        save_users(users)
-    await q.edit_message_text(
-        TEXTS[lang]["welcome"] + "\n\n" + TEXTS[lang]["instructions"],
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=promo_keyboard(),
+    # Step 1: Send welcome message
+    await update.message.reply_text("you're 1 click away from getting 50,000 pesos")
+    
+    # Wait 2 seconds
+    await asyncio.sleep(2)
+    
+    # Step 2: Send button with link to register
+    msg2 = await update.message.reply_text(
+        "Tap below to register:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Click here", callback_data="funnel_link")]
+        ])
     )
 
+async def cb_funnel_link(update: Update, context):
+    q = update.callback_query
+    await q.answer()
+    
+    # Delete the previous message
+    await q.message.delete()
+    
+    # Step 3: Send the actual link
+    await q.message.reply_text(
+        "Click below to go to the website:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Click here to register", url=REGISTER_URL)]
+        ])
+    )
+    
+    # Wait 4 seconds (simulating checking if they clicked)
+    await asyncio.sleep(4)
+    
+    # Step 4: Send the checkpoint message
+    await q.message.reply_text(
+        "have you registered so i can send you which game to play to win 50,000 pesos",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("yes, Lets play", callback_data="funnel_yes")],
+            [InlineKeyboardButton("no, i havent", callback_data="funnel_no")]
+        ])
+    )
 
+async def cb_funnel_yes(update: Update, context):
+    q = update.callback_query
+    await q.answer()
+    await q.message.delete()
+    
+    # Step 5: Show the slot machine image
+    # (Using a generic slot machine placeholder image)
+    await q.message.reply_photo(
+        photo="https://images.unsplash.com/photo-1596838132731-3301c3fd4317?ixlib=rb-4.0.3&auto=format&fit=crop&w=1000&q=80",
+        caption="this is the slot machine to play",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("found it", callback_data="funnel_found")]
+        ])
+    )
+
+async def cb_funnel_no(update: Update, context):
+    q = update.callback_query
+    await q.answer()
+    await q.message.delete()
+    
+    # Step 5 (Alt): Send chance to register again
+    await q.message.reply_text(
+        "this is your chance to register",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Click here to register", url=REGISTER_URL)],
+            [InlineKeyboardButton("I have registered", callback_data="funnel_link")]
+        ])
+    )
+
+async def cb_funnel_found(update: Update, context):
+    q = update.callback_query
+    await q.answer()
+    await q.message.delete()
+    
+    # Step 6: The final God Mode message
+    await q.message.reply_text(
+        "deposit 100 pesos now then bet twice with just 1 pesos wait for 5 seconds and bet with 1.5 pesos which will unlock god mode on the machine, enjoy an win now"
+    )
+
+# Broadcast trigger from the 5-hour message
 async def cb_reminder_play(update: Update, context):
     q = update.callback_query
     await q.answer()
-    await q.message.reply_text("Tap below 👇", reply_markup=promo_keyboard())
+    await q.message.reply_text(
+        "Click below to register:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Click here", url=REGISTER_URL)]
+        ])
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -375,7 +414,6 @@ async def cb_reminder_play(update: Update, context):
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_admin(update: Update, context):
     uid = update.effective_user.id
-    logger.info("/admin from %s", uid)
     if not is_admin_user(uid, context):
         await update.message.reply_text(
             f"⛔ Not authorised.\nYour ID: {uid}\nExpected: {sorted(ADMIN_IDS)}"
@@ -427,10 +465,13 @@ async def cb_admin_proceed(update: Update, context):
         await q.answer("Not authorised")
         return
     await q.answer()
-    await update.effective_chat.send_message(
-        TEXTS["en"]["welcome"],
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=language_keyboard(),
+    await q.message.reply_text("you're 1 click away from getting 50,000 pesos")
+    await asyncio.sleep(2)
+    await q.message.reply_text(
+        "Tap below to register:",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Click here", callback_data="funnel_link")]
+        ])
     )
 
 
@@ -522,11 +563,19 @@ def main():
     app.add_handler(CommandHandler("whoami", cmd_whoami))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    
+    # Admin Callbacks
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
-    app.add_handler(CallbackQueryHandler(cb_language, pattern=r"^lang_(en|tl)$"))
-    app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern=r"^reminder_play$"))
+    
+    # Original Funnel Callbacks
+    app.add_handler(CallbackQueryHandler(cb_funnel_link, pattern="^funnel_link$"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes$"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no$"))
+    app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found$"))
+    app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
+    
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload))
     app.add_error_handler(error_handler)
 
