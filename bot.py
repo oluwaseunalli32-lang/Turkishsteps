@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — Language Selection + Original Funnel + Global Promo Scheduler
+philisteps bot — 7-Second Auto-Delete Funnel + Language Selection + Promo Scheduler
 """
 
 import asyncio
@@ -149,20 +149,19 @@ def is_admin_user(user_id: int, context=None) -> bool:
     return False
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Message Tracking (For deleting old messages)
+# Auto-Delete Helper (7 Seconds)
 # ─────────────────────────────────────────────────────────────────────────────
-def track_msg(context, msg):
-    if "msgs" not in context.chat_data:
-        context.chat_data["msgs"] = []
-    context.chat_data["msgs"].append(msg.message_id)
+async def delete_msg_job(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    try:
+        await context.bot.delete_message(chat_id=job.chat_id, message_id=job.data)
+    except Exception:
+        pass # Message was already deleted by the user or a callback
 
-async def clear_old_msgs(context, chat_id):
-    for mid in context.chat_data.get("msgs", []):
-        try:
-            await context.bot.delete_message(chat_id, mid)
-        except Exception:
-            pass
-    context.chat_data["msgs"] = []
+def auto_delete(context, chat_id, message_id, delay=7):
+    context.job_queue.run_once(
+        delete_msg_job, when=delay, chat_id=chat_id, data=message_id
+    )
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Funnel Logic
@@ -170,33 +169,31 @@ async def clear_old_msgs(context, chat_id):
 async def run_funnel(chat_id, lang, context):
     t = FUNNEL_TEXTS[lang]
     
-    # Step 1
+    # Step 1: Welcome message (Deletes in 7 seconds)
     m1 = await context.bot.send_message(chat_id, t["welcome"])
-    track_msg(context, m1)
+    auto_delete(context, chat_id, m1.message_id, 7)
     await asyncio.sleep(2)
     
-    # Step 2
+    # Step 2: Register link (Deletes in 7 seconds)
     m2 = await context.bot.send_message(
         chat_id, t["prompt_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
     )
-    track_msg(context, m2)
+    auto_delete(context, chat_id, m2.message_id, 7)
     await asyncio.sleep(4)
     
-    # Step 3 (Checkpoint)
-    m3 = await context.bot.send_message(
+    # Step 3: Checkpoint (Does NOT auto-delete, waits for user input)
+    await context.bot.send_message(
         chat_id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(t["btn_yes"], callback_data=f"funnel_yes_{lang}")],
             [InlineKeyboardButton(t["btn_no"], callback_data=f"funnel_no_{lang}")]
         ])
     )
-    track_msg(context, m3)
 
-async def timeout_lang(context):
+async def timeout_lang(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     chat_id = job.chat_id
-    # Check if user already chose a language
     if context.chat_data.get("lang_chosen"):
         return
     await run_funnel(chat_id, "en", context)
@@ -210,34 +207,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_admin_panel(update, context, page=1)
         return
 
-    # Clean up past messages
-    await clear_old_msgs(context, user.id)
     context.chat_data["lang_chosen"] = False
 
     # Language prompt
-    m = await update.message.reply_text(
+    await update.message.reply_text(
         "Please choose your language:\nPumili ng wika:",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
              InlineKeyboardButton("Tagalog 🇵🇭", callback_data="lang_tl")]
         ])
     )
-    track_msg(context, m)
 
-    # Schedule 20-second timeout
-    context.job_queue.run_once(
-        timeout_lang, 
-        when=20, 
-        chat_id=user.id, 
-        name=f"lang_{user.id}"
-    )
+    # Schedule 20-second timeout (defaults to English if no click)
+    context.job_queue.run_once(timeout_lang, when=20, chat_id=user.id, name=f"lang_{user.id}")
 
 async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tl"
     
-    # Prevent the 20s timeout from firing
     context.chat_data["lang_chosen"] = True
     for job in context.job_queue.get_jobs_by_name(f"lang_{q.from_user.id}"):
         job.schedule_removal()
@@ -248,7 +236,9 @@ async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         users[uid]["lang"] = lang
         save_users(users)
 
-    await clear_old_msgs(context, q.from_user.id)
+    try: await q.message.delete()
+    except Exception: pass
+    
     await run_funnel(q.from_user.id, lang, context)
 
 async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -257,9 +247,10 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     
-    await clear_old_msgs(context, q.from_user.id)
+    try: await q.message.delete()
+    except Exception: pass
     
-    # Send Image
+    # Send Image (Deletes in 7 seconds)
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
@@ -269,17 +260,16 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]
             ])
         )
-        track_msg(context, m)
+        auto_delete(context, q.from_user.id, m.message_id, 7)
     except Exception as e:
         logger.error(f"Failed to send image: {e}")
-        # Fallback if image is missing
         m = await context.bot.send_message(
             chat_id=q.from_user.id, text=t["slot_caption"],
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]
             ])
         )
-        track_msg(context, m)
+        auto_delete(context, q.from_user.id, m.message_id, 7)
 
 async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -287,26 +277,26 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     
-    await clear_old_msgs(context, q.from_user.id)
+    try: await q.message.delete()
+    except Exception: pass
     
-    # Send chance to register again
+    # Send chance to register again (Deletes in 7 seconds)
     m1 = await context.bot.send_message(
         q.from_user.id, t["chance_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
     )
-    track_msg(context, m1)
+    auto_delete(context, q.from_user.id, m1.message_id, 7)
     
     await asyncio.sleep(4)
     
-    # Send Checkpoint again
-    m2 = await context.bot.send_message(
+    # Send Checkpoint again (Does NOT auto-delete)
+    await context.bot.send_message(
         q.from_user.id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(t["btn_yes"], callback_data=f"funnel_yes_{lang}")],
             [InlineKeyboardButton(t["btn_no"], callback_data=f"funnel_no_{lang}")]
         ])
     )
-    track_msg(context, m2)
 
 async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -314,11 +304,11 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     
-    await clear_old_msgs(context, q.from_user.id)
+    try: await q.message.delete()
+    except Exception: pass
     
     # Final God Mode Message
-    m = await context.bot.send_message(q.from_user.id, t["god_mode"])
-    track_msg(context, m)
+    await context.bot.send_message(q.from_user.id, t["god_mode"])
 
 async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -331,7 +321,7 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Promo & Admin (Unchanged)
+# Promo & Admin 
 # ─────────────────────────────────────────────────────────────────────────────
 def promo_keyboard():
     return InlineKeyboardMarkup([
@@ -392,8 +382,7 @@ async def send_admin_panel(update, context, page=1, edit=False):
         try:
             await update.callback_query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
-        except Exception as e:
-            pass
+        except Exception: pass
     if update.message:
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     else:
@@ -447,7 +436,7 @@ async def send_global_promo(context):
         try:
             await context.bot.send_message(chat_id=int(uid), text=msg, reply_markup=promo_keyboard())
             sent += 1
-        except Exception as e:
+        except Exception:
             failed += 1
         await asyncio.sleep(0.3)
 
@@ -484,7 +473,8 @@ async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
         await q.answer("Not authorised"); return
     await q.answer()
-    await clear_old_msgs(context, q.from_user.id)
+    try: await q.message.delete()
+    except Exception: pass
     await run_funnel(q.from_user.id, "en", context)
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
