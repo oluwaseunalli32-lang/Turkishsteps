@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-philisteps bot — 7-Second Auto-Delete Funnel + Language Selection + Promo Scheduler
+philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Global Promo
 """
 
 import asyncio
@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import Conflict
+from telegram.error import Conflict, Forbidden
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -29,11 +29,12 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise SystemExit("BOT_TOKEN env var not set")
 
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "8297728256"))
+# Added 6668205975 to the list of admins
 ADMIN_IDS = {
-    int(x.strip()) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()
+    8048582254,
+    6668205975,
+    int(os.environ.get("ADMIN_ID", "8297728256"))
 }
-ADMIN_IDS.add(ADMIN_ID)
 
 REGISTER_URL = "https://qtfeh.777haha.cloud/register.html"
 
@@ -43,6 +44,7 @@ USERS_FILE = "users.json"
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
 PROMO_START_DELAY = 5 * 3600
+FOLLOWUP_INTERVAL_SECONDS = 12 * 3600
 STARTUP_GRACE_SECONDS = 20
 PH_TZ = timezone(timedelta(hours=8))
 ADMIN_PAGE_SIZE = 20
@@ -59,7 +61,7 @@ logging.basicConfig(
 logger = logging.getLogger("philisteps")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Texts (English & Tagalog Funnel)
+# Texts
 # ─────────────────────────────────────────────────────────────────────────────
 FUNNEL_TEXTS = {
     "en": {
@@ -73,6 +75,7 @@ FUNNEL_TEXTS = {
         "btn_found": "found it",
         "chance_reg": "this is your chance to register",
         "god_mode": "deposit 100 pesos now then bet twice with just 1 pesos wait for 5 seconds and bet with 1.5 pesos which will unlock god mode on the machine, enjoy an win now",
+        "followup": "Have you registered on the site yet? Have you received your 50,000 pesos bonus? Tap below to check!",
     },
     "tl": {
         "welcome": "1 click ka na lang para makakuha ng 50,000 pesos",
@@ -85,6 +88,7 @@ FUNNEL_TEXTS = {
         "btn_found": "nakita ko",
         "chance_reg": "ito na ang pagkakataon mo para mag-register",
         "god_mode": "mag-deposit ng 100 pesos ngayon tapos mag-bet ng dalawang beses ng 1 pesos, maghintay ng 5 segundo at mag-bet ng 1.5 pesos para ma-unlock ang god mode sa machine, mag-enjoy at manalo na",
+        "followup": "Nakapag-register ka na ba sa site? Natanggap mo na ba ang 50,000 pesos bonus mo? Pindutin sa ibaba para i-check!",
     }
 }
 
@@ -156,11 +160,47 @@ async def delete_msg_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.delete_message(chat_id=job.chat_id, message_id=job.data)
     except Exception:
-        pass # Message was already deleted by the user or a callback
+        pass
 
 def auto_delete(context, chat_id, message_id, delay=7):
     context.job_queue.run_once(
         delete_msg_job, when=delay, chat_id=chat_id, data=message_id
+    )
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 12-Hour Follow-up Automation
+# ─────────────────────────────────────────────────────────────────────────────
+async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+    chat_id = job.chat_id
+    users = get_users(context)
+    user = users.get(str(chat_id), {})
+    lang = user.get("lang", "en")
+    t = FUNNEL_TEXTS[lang]
+    
+    try:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=t["followup"],
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]
+            ])
+        )
+    except Forbidden:
+        job.schedule_removal()
+    except Exception as e:
+        logger.error(f"Followup error for {chat_id}: {e}")
+
+def start_12h_followup(context, chat_id):
+    for job in context.job_queue.get_jobs_by_name(f"followup_{chat_id}"):
+        job.schedule_removal()
+        
+    context.job_queue.run_repeating(
+        send_12h_followup,
+        interval=FOLLOWUP_INTERVAL_SECONDS,
+        first=FOLLOWUP_INTERVAL_SECONDS,
+        chat_id=chat_id,
+        name=f"followup_{chat_id}"
     )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -169,12 +209,10 @@ def auto_delete(context, chat_id, message_id, delay=7):
 async def run_funnel(chat_id, lang, context):
     t = FUNNEL_TEXTS[lang]
     
-    # Step 1: Welcome message (Deletes in 7 seconds)
     m1 = await context.bot.send_message(chat_id, t["welcome"])
     auto_delete(context, chat_id, m1.message_id, 7)
     await asyncio.sleep(2)
     
-    # Step 2: Register link (Deletes in 7 seconds)
     m2 = await context.bot.send_message(
         chat_id, t["prompt_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
@@ -182,7 +220,6 @@ async def run_funnel(chat_id, lang, context):
     auto_delete(context, chat_id, m2.message_id, 7)
     await asyncio.sleep(4)
     
-    # Step 3: Checkpoint (Does NOT auto-delete, waits for user input)
     await context.bot.send_message(
         chat_id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
@@ -207,9 +244,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_admin_panel(update, context, page=1)
         return
 
+    start_12h_followup(context, user.id)
+
     context.chat_data["lang_chosen"] = False
 
-    # Language prompt
     await update.message.reply_text(
         "Please choose your language:\nPumili ng wika:",
         reply_markup=InlineKeyboardMarkup([
@@ -218,7 +256,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
     )
 
-    # Schedule 20-second timeout (defaults to English if no click)
     context.job_queue.run_once(timeout_lang, when=20, chat_id=user.id, name=f"lang_{user.id}")
 
 async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -250,11 +287,10 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try: await q.message.delete()
     except Exception: pass
     
-    # Send Image (Deletes in 7 seconds)
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
-            photo="slot_machine.jpeg", # Make sure this is uploaded to GitHub!
+            photo="slot_machine.jpeg",
             caption=t["slot_caption"],
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]
@@ -280,7 +316,6 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try: await q.message.delete()
     except Exception: pass
     
-    # Send chance to register again (Deletes in 7 seconds)
     m1 = await context.bot.send_message(
         q.from_user.id, t["chance_reg"],
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]])
@@ -289,7 +324,6 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await asyncio.sleep(4)
     
-    # Send Checkpoint again (Does NOT auto-delete)
     await context.bot.send_message(
         q.from_user.id, t["checkpoint"],
         reply_markup=InlineKeyboardMarkup([
@@ -307,8 +341,10 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try: await q.message.delete()
     except Exception: pass
     
-    # Final God Mode Message
     await context.bot.send_message(q.from_user.id, t["god_mode"])
+    
+    for job in context.job_queue.get_jobs_by_name(f"followup_{q.from_user.id}"):
+        job.schedule_removal()
 
 async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -368,7 +404,12 @@ def _build_admin_page(users, page):
         InlineKeyboardButton("🔄 Refresh", callback_data=f"admin_page_{page}"),
         InlineKeyboardButton("📋 Full list", callback_data="admin_full"),
     ])
+    
+    buttons.append([
+        InlineKeyboardButton("📢 Send Next Promo Blast", callback_data="admin_send_promo")
+    ])
     buttons.append([InlineKeyboardButton("▶️ Proceed as user", callback_data="admin_proceed")])
+    
     return text, InlineKeyboardMarkup(buttons)
 
 async def send_admin_panel(update, context, page=1, edit=False):
@@ -418,8 +459,9 @@ async def notify_admin_new_user(context, user):
     name = user.full_name or "(no name)"
     ts = datetime.now(PH_TZ).strftime("%Y-%m-%d %H:%M:%S")
     try:
+        # Notify the primary admin (first in the set)
         await context.bot.send_message(
-            ADMIN_ID,
+            list(ADMIN_IDS)[0],
             f"🆕 <strong>New user started the bot</strong>\n\n🆔 ID: <code>{user.id}</code>\n👤 Username: {uname}\n📝 Name: {name}\n🕐 Time: {ts}",
             parse_mode=ParseMode.HTML,
         )
@@ -477,6 +519,14 @@ async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception: pass
     await run_funnel(q.from_user.id, "en", context)
 
+async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_admin_user(update.effective_user.id, context):
+        await q.answer("Not authorised"); return
+    await q.answer("Starting promo blast...")
+    await send_global_promo(context)
+    await q.message.reply_text("✅ Promo blast sent to all users!")
+
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context): return
     context.application.bot_data["awaiting_broadcast"] = update.effective_chat.id
@@ -530,6 +580,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
     app.add_handler(CallbackQueryHandler(cb_admin_proceed, pattern=r"^admin_proceed$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_send_promo, pattern="^admin_send_promo$"))
     
     app.add_handler(CallbackQueryHandler(cb_funnel_yes, pattern="^funnel_yes_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no_"))
