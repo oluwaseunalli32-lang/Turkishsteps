@@ -285,7 +285,7 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
-            photo="slot_machine.jpeg",
+            photo="slot_machine.jpg",
             caption=t["slot_caption"],
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]]
