@@ -74,7 +74,6 @@ FUNNEL_TEXTS = {
         "chance_reg": "this is your chance to register",
         "god_mode": "deposit 100 lira now then bet twice with just 1 lira wait for 5 seconds and bet with 1.5 lira which will unlock god mode on the machine, enjoy an win now",
         "followup": "Have you registered on the site yet? Have you received your 50,000 lira bonus? Tap below to check!",
-        # ✅ 2-hour reminder sequence (English) — last message gets the button
         "reminder_2h": [
             "Hey,",
             "Hello, are you online?",
@@ -84,7 +83,7 @@ FUNNEL_TEXTS = {
         ],
         "reminder_2h_btn": "Sign up & claim 50,000 lira",
     },
-        "tr": {
+    "tr": {
         "welcome": "50.000 lira kazanmak için 1 tık uzaktasınız",
         "prompt_reg": "Kayıt olmak için aşağıdaki butona tıklayın",
         "btn_reg": "kayıt olmak için buraya tıklayın",
@@ -96,7 +95,6 @@ FUNNEL_TEXTS = {
         "chance_reg": "bu kayıt olma şansınız",
         "god_mode": "şimdi 100 lira yatırın, ardından sadece 1 lira ile iki kez bahis yapın, 5 saniye bekleyin ve 1.5 lira ile bahis yapın; bu, makinede god mode'u açacak, eğlenin ve şimdi kazanın",
         "followup": "Henüz siteye kaydoldunuz mu? 50.000 lira bonusunuzu aldınız mı? Kontrol etmek için aşağıya dokunun!",
-        # ✅ 2-hour reminder sequence (Turkish) — last message gets the button
         "reminder_2h": [
             "Hey,",
             "Merhaba, çevrimiçi misin?",
@@ -118,6 +116,7 @@ PROMO_MESSAGES = [
     "Your free entry hasn't been used yet — 50,000 lira could be yours today!",
     "Didn't you want to win today? One tap is all it takes to get started.",
 ]
+
 # ─────────────────────────────────────────────────────────────────────────────
 # User persistence
 # ─────────────────────────────────────────────────────────────────────────────
@@ -223,8 +222,10 @@ def start_12h_followup(context, chat_id):
         chat_id=chat_id,
         name=f"followup_{chat_id}",
     )
-    # ─────────────────────────────────────────────────────────────────────────────
-# ✅ 2-Hour Reminder Sequence (5 messages, 5s apart, LAST one has button)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2-Hour Reminder Sequence (5 messages, 5s apart, LAST one has button)
 # ─────────────────────────────────────────────────────────────────────────────
 async def send_2h_reminder(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
@@ -235,11 +236,9 @@ async def send_2h_reminder(context: ContextTypes.DEFAULT_TYPE):
     t = FUNNEL_TEXTS[lang]
     messages = t["reminder_2h"]
     try:
-        # Messages 1-4: plain text, 5 seconds apart
         for msg in messages[:-1]:
             await context.bot.send_message(chat_id=chat_id, text=msg)
             await asyncio.sleep(5)
-        # Message 5: last text + link + inline button
         await context.bot.send_message(
             chat_id=chat_id,
             text=messages[-1],
@@ -315,7 +314,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     start_12h_followup(context, user.id)
-    start_2h_reminder(context, user.id)  # ✅ schedule 2h reminder
+    start_2h_reminder(context, user.id)
     context.chat_data["lang_chosen"] = False
 
     await update.message.reply_text(
@@ -332,7 +331,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.job_queue.run_once(
         timeout_lang, when=20, chat_id=user.id, name=f"lang_{user.id}"
     )
-    async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+
+async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tr"
@@ -429,7 +430,6 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await context.bot.send_message(q.from_user.id, t["god_mode"])
-    # Cancel both reminders once the funnel is completed
     for job in context.job_queue.get_jobs_by_name(f"followup_{q.from_user.id}"):
         job.schedule_removal()
     for job in context.job_queue.get_jobs_by_name(f"reminder2h_{q.from_user.id}"):
@@ -445,7 +445,8 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [[InlineKeyboardButton("click here to register", url=REGISTER_URL)]]
         ),
     )
-    # ─────────────────────────────────────────────────────────────────────────────
+    
+# ─────────────────────────────────────────────────────────────────────────────
 # Promo & Admin
 # ─────────────────────────────────────────────────────────────────────────────
 def promo_keyboard():
@@ -572,7 +573,9 @@ async def send_full_list(update, context):
         except Exception:
             pass
         await asyncio.sleep(0.5)
-        async def notify_admin_new_user(context, user):
+
+
+async def notify_admin_new_user(context, user):
     if user.id in ADMIN_IDS:
         return
     uname = f"@{user.username}" if user.username else "(no username)"
