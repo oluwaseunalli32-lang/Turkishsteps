@@ -37,7 +37,7 @@ SLOT_IMAGE = "slot_machine.jpg"
 
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
-STATS_FILE = "stats.json" # ✅ NEW: File to store clicks
+STATS_FILE = "stats.json"
 
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
@@ -167,7 +167,6 @@ def is_admin_user(user_id: int, context=None) -> bool:
             return True
     return False
 
-# ✅ NEW: Stats Tracking Functions
 def get_stats(context) -> dict:
     if "stats" not in context.application.bot_data:
         try:
@@ -189,7 +188,6 @@ def increment_stat(context, key):
     except Exception as e:
         logger.warning("Could not write stats: %s", e)
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Auto-Delete Helper (7 Seconds)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -204,7 +202,6 @@ def auto_delete(context, chat_id, message_id, delay=7):
     context.job_queue.run_once(
         delete_msg_job, when=delay, chat_id=chat_id, data=message_id
     )
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Automations (Followup & Reminders)
@@ -273,7 +270,6 @@ def start_hourly_reminder(context, chat_id):
         name=f"hourly_reminder_{chat_id}",
     )
 
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Funnel Logic & Tracking
 # ─────────────────────────────────────────────────────────────────────────────
@@ -314,7 +310,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     is_adm = is_admin_user(user.id, context)
     
-    # Check if this is a brand new user before registering
     users = get_users(context)
     is_new = str(user.id) not in users
     
@@ -350,7 +345,6 @@ async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tr"
 
-    # ✅ Track Language
     increment_stat(context, f"lang_{lang}")
 
     context.chat_data["lang_chosen"] = True
@@ -373,7 +367,6 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     
-    # ✅ Track Yes
     increment_stat(context, "funnel_yes")
 
     lang = q.data.split("_")[-1]
@@ -408,7 +401,6 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
-    # ✅ Track No
     increment_stat(context, "funnel_no")
 
     lang = q.data.split("_")[-1]
@@ -442,7 +434,6 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
-    # ✅ Track Found It
     increment_stat(context, "funnel_found")
 
     lang = q.data.split("_")[-1]
@@ -461,7 +452,6 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
 
-    # ✅ Track Play Now Click
     increment_stat(context, "reminder_play_clicks")
 
     await q.message.reply_text(
@@ -470,7 +460,6 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [[InlineKeyboardButton("click here to register", url=REGISTER_URL)]]
         ),
     )
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Reports Command
@@ -508,7 +497,6 @@ async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     await update.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN)
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Promo & Admin
@@ -741,7 +729,8 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
         parse_mode=ParseMode.HTML,
     )
 
-def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ✅ FIXED: Made async so it doesn't crash with TypeError
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
         logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
     else:
