@@ -465,7 +465,11 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Reports Command
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # ✅ Added Logging to confirm the bot sees the command
+    logger.info(f"Received /WHATSTHEREPORTS command from user {update.effective_user.id}")
+
     if not is_admin_user(update.effective_user.id, context):
+        logger.warning(f"User {update.effective_user.id} is not an admin.")
         return
 
     users = get_users(context)
@@ -479,24 +483,29 @@ async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TY
             active_reminders += 1
 
     report_text = (
-        "📊 **Bot Analytics & Tracking Report**\n\n"
-        f"👤 **Total bot users:** {total_users}\n"
+        "📊 BOT ANALYTICS & TRACKING REPORT\n\n"
+        f"👤 Total bot users: {total_users}\n"
         f"🇬🇧 English selected: {stats.get('lang_en', 0)}\n"
         f"🇹🇷 Turkish selected: {stats.get('lang_tr', 0)}\n\n"
-        "👇 **Funnel Button Clicks:**\n"
+        "👇 FUNNEL BUTTON CLICKS:\n"
         f"✅ 'Yes, Lets play': {stats.get('funnel_yes', 0)}\n"
         f"❌ 'No, i havent': {stats.get('funnel_no', 0)}\n"
         f"🎰 'Found it' (Saw slot machine): {stats.get('funnel_found', 0)}\n\n"
-        "🔗 **Link / Reminder Clicks:**\n"
+        "🔗 LINK / REMINDER CLICKS:\n"
         f"▶️ 'Play Now' clicked on reminders: {stats.get('reminder_play_clicks', 0)}\n"
-        "*(Note: Direct URL clicks to the casino site cannot be tracked by Telegram bots)*\n\n"
-        "⏰ **Automations Running:**\n"
+        "(Note: Direct URL clicks to the casino site cannot be tracked by Telegram bots)\n\n"
+        "⏰ AUTOMATIONS RUNNING:\n"
         f"Active hourly reminders (users): {active_reminders}\n"
         f"Hourly reminders sent (total): {stats.get('hourly_reminders_sent', 0)}\n"
         f"12h Followups sent (total): {stats.get('followups_sent', 0)}"
     )
 
-    await update.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN)
+    try:
+        # ✅ Removed Markdown completely so it cannot fail to send
+        await update.message.reply_text(report_text)
+        logger.info("Report sent successfully.")
+    except Exception as e:
+        logger.error(f"Failed to send report: {e}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Promo & Admin
@@ -729,7 +738,6 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
         parse_mode=ParseMode.HTML,
     )
 
-# ✅ FIXED: Made async so it doesn't crash with TypeError
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
         logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
@@ -758,7 +766,7 @@ def main():
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     
-    # Reports
+    # ✅ Added both uppercase and lowercase
     app.add_handler(CommandHandler("WHATSTHEREPORTS", cmd_whats_the_reports))
     app.add_handler(CommandHandler("whatsthereports", cmd_whats_the_reports))
 
