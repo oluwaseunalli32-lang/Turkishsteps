@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-""" philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Hourly Reminder + Global Promo """
+""" philisteps bot — Funnel + Tracking + Reports """
 
 import asyncio
 import json
@@ -33,27 +33,21 @@ ADMIN_IDS = {
 }
 
 REGISTER_URL = "https://t2m.co/xwintelegram"
-
-# ✅ Local file in the SAME repo as this script (must be in the repo root)
 SLOT_IMAGE = "slot_machine.jpg"
 
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
+STATS_FILE = "stats.json" # ✅ NEW: File to store clicks
+
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
 PROMO_START_DELAY = 5 * 3600
-
-# 12h follow-up (unchanged)
 FOLLOWUP_INTERVAL_SECONDS = 12 * 3600
-
-# ✅ Hourly reminder (replaces the old one-shot 2h reminder)
 HOURLY_REMINDER_INTERVAL_SECONDS = 3600
-HOURLY_REMINDER_FIRST_DELAY = 3600  # first reminder 1 hour after /start
-
+HOURLY_REMINDER_FIRST_DELAY = 3600
 STARTUP_GRACE_SECONDS = 20
 
 TR_TZ = timezone(timedelta(hours=3))
-
 ADMIN_PAGE_SIZE = 20
 TG_SAFE_CHUNK = 3800
 GLOBAL_PROMO_JOB_NAME = "global_promo"
@@ -74,7 +68,6 @@ FUNNEL_TEXTS = {
     "en": {
         "welcome": "you're 1 click away from getting 50,000 lira",
         "prompt_reg": "Click the button below to register",
-        # Permanent promo (never auto-deleted) — also used by the hourly reminder
         "permanent_promo": (
             "🎰 1000₺ NO-DEPOSIT FREE SPINS\n\n"
             "✅ Spin Value: 10₺\n"
@@ -91,19 +84,10 @@ FUNNEL_TEXTS = {
         "chance_reg": "this is your chance to register",
         "god_mode": "deposit 100 lira now then bet twice with just 1 lira wait for 5 seconds and bet with 1.5 lira which will unlock god mode on the machine, enjoy an win now",
         "followup": "Have you registered on the site yet? Have you received your 50,000 lira bonus? Tap below to check!",
-        "reminder_2h": [
-            "Hey,",
-            "Hello, are you online?",
-            "You forgot something again",
-            "You forgot to sign up",
-            "Here is the link to sign up and claim 50,000 lira",
-        ],
-        "reminder_2h_btn": "Sign up & claim 50,000 lira",
     },
     "tr": {
         "welcome": "50.000 lira kazanmak için 1 tık uzaktasınız",
         "prompt_reg": "Kayıt olmak için aşağıdaki butona tıklayın",
-        # Permanent promo (never auto-deleted) — also used by the hourly reminder
         "permanent_promo": (
             "🎰 1000₺ YATIRIMSIZ FREE SPINS\n\n"
             "✅ Spin Değeri: 10₺\n"
@@ -120,14 +104,6 @@ FUNNEL_TEXTS = {
         "chance_reg": "bu kayıt olma şansınız",
         "god_mode": "şimdi 100 lira yatırın, ardından sadece 1 lira ile iki kez bahis yapın, 5 saniye bekleyin ve 1.5 lira ile bahis yapın; bu, makinede god mode'u açacak, eğlenin ve şimdi kazanın",
         "followup": "Henüz siteye kaydoldunuz mu? 50.000 lira bonusunuzu aldınız mı? Kontrol etmek için aşağıya dokunun!",
-        "reminder_2h": [
-            "Hey,",
-            "Merhaba, çevrimiçi misin?",
-            "Yine bir şeyi unuttun",
-            "Kayıt olmayı unuttun",
-            "İşte kayıt olup 50.000 lira kazanmanız için link",
-        ],
-        "reminder_2h_btn": "Kayıt ol & 50.000 lira kazan",
     },
 }
 
@@ -143,7 +119,7 @@ PROMO_MESSAGES = [
 ]
 
 # ─────────────────────────────────────────────────────────────────────────────
-# User persistence
+# Data & Stats Persistence
 # ─────────────────────────────────────────────────────────────────────────────
 def load_all_users() -> dict:
     users = {}
@@ -156,7 +132,6 @@ def load_all_users() -> dict:
             logger.warning("Could not read %s: %s", path, e)
     return users
 
-
 def save_users(users: dict) -> None:
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
@@ -164,12 +139,10 @@ def save_users(users: dict) -> None:
     except Exception as e:
         logger.warning("Could not write %s: %s", USERS_FILE, e)
 
-
 def get_users(context) -> dict:
     if "users" not in context.application.bot_data:
         context.application.bot_data["users"] = load_all_users()
     return context.application.bot_data["users"]
-
 
 def register_user(context, user, is_admin=False):
     users = get_users(context)
@@ -184,7 +157,6 @@ def register_user(context, user, is_admin=False):
     save_users(users)
     return users[uid]
 
-
 def is_admin_user(user_id: int, context=None) -> bool:
     if user_id in ADMIN_IDS:
         return True
@@ -194,6 +166,28 @@ def is_admin_user(user_id: int, context=None) -> bool:
         if rec and rec.get("is_admin"):
             return True
     return False
+
+# ✅ NEW: Stats Tracking Functions
+def get_stats(context) -> dict:
+    if "stats" not in context.application.bot_data:
+        try:
+            if os.path.exists(STATS_FILE):
+                with open(STATS_FILE, encoding="utf-8") as f:
+                    context.application.bot_data["stats"] = json.load(f)
+            else:
+                context.application.bot_data["stats"] = {}
+        except Exception:
+            context.application.bot_data["stats"] = {}
+    return context.application.bot_data["stats"]
+
+def increment_stat(context, key):
+    stats = get_stats(context)
+    stats[key] = stats.get(key, 0) + 1
+    try:
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(stats, f, indent=2)
+    except Exception as e:
+        logger.warning("Could not write stats: %s", e)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -206,7 +200,6 @@ async def delete_msg_job(context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-
 def auto_delete(context, chat_id, message_id, delay=7):
     context.job_queue.run_once(
         delete_msg_job, when=delay, chat_id=chat_id, data=message_id
@@ -214,7 +207,7 @@ def auto_delete(context, chat_id, message_id, delay=7):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 12-Hour Follow-up Automation
+# Automations (Followup & Reminders)
 # ─────────────────────────────────────────────────────────────────────────────
 async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
@@ -231,11 +224,11 @@ async def send_12h_followup(context: ContextTypes.DEFAULT_TYPE):
                 [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
             ),
         )
+        increment_stat(context, "followups_sent")
     except Forbidden:
         job.schedule_removal()
     except Exception as e:
         logger.error(f"Followup error for {chat_id}: {e}")
-
 
 def start_12h_followup(context, chat_id):
     for job in context.job_queue.get_jobs_by_name(f"followup_{chat_id}"):
@@ -248,10 +241,6 @@ def start_12h_followup(context, chat_id):
         name=f"followup_{chat_id}",
     )
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# ✅ Hourly Reminder — sends the promo text + sign-up link every hour
-# ─────────────────────────────────────────────────────────────────────────────
 async def send_hourly_reminder(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     chat_id = job.chat_id
@@ -267,12 +256,11 @@ async def send_hourly_reminder(context: ContextTypes.DEFAULT_TYPE):
                 [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
             ),
         )
+        increment_stat(context, "hourly_reminders_sent")
     except Forbidden:
-        logger.info(f"Hourly reminder skipped (user blocked bot): {chat_id}")
         job.schedule_removal()
     except Exception as e:
         logger.error(f"Hourly reminder error for {chat_id}: {e}")
-
 
 def start_hourly_reminder(context, chat_id):
     for job in context.job_queue.get_jobs_by_name(f"hourly_reminder_{chat_id}"):
@@ -287,26 +275,21 @@ def start_hourly_reminder(context, chat_id):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Funnel Logic
+# Funnel Logic & Tracking
 # ─────────────────────────────────────────────────────────────────────────────
 async def run_funnel(chat_id, lang, context):
     t = FUNNEL_TEXTS[lang]
-
-    # Welcome (no link) — still auto-deleted after 7s
     m1 = await context.bot.send_message(chat_id, t["welcome"])
     auto_delete(context, chat_id, m1.message_id, 7)
-
     await asyncio.sleep(2)
 
-    # Permanent promo + register button — NOT auto-deleted
     await context.bot.send_message(
         chat_id,
-        t["permanent_promo"],
+        t["prompt_reg"], 
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
         ),
     )
-
     await asyncio.sleep(4)
 
     await context.bot.send_message(
@@ -320,7 +303,6 @@ async def run_funnel(chat_id, lang, context):
         ),
     )
 
-
 async def timeout_lang(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     chat_id = job.chat_id
@@ -328,18 +310,24 @@ async def timeout_lang(context: ContextTypes.DEFAULT_TYPE):
         return
     await run_funnel(chat_id, "en", context)
 
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     is_adm = is_admin_user(user.id, context)
+    
+    # Check if this is a brand new user before registering
+    users = get_users(context)
+    is_new = str(user.id) not in users
+    
     register_user(context, user, is_admin=is_adm)
+    if is_new:
+        increment_stat(context, "total_started")
 
     if is_adm:
         await send_admin_panel(update, context, page=1)
         return
 
     start_12h_followup(context, user.id)
-    start_hourly_reminder(context, user.id)   # ✅ hourly reminder
+    start_hourly_reminder(context, user.id)
     context.chat_data["lang_chosen"] = False
 
     await update.message.reply_text(
@@ -347,8 +335,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("English ", callback_data="lang_en"),
-                    InlineKeyboardButton("Türkçe ", callback_data="lang_tr"),
+                    InlineKeyboardButton("English 🇬🇧", callback_data="lang_en"),
+                    InlineKeyboardButton("Türkçe 🇹🇷", callback_data="lang_tr"),
                 ]
             ]
         ),
@@ -357,11 +345,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         timeout_lang, when=20, chat_id=user.id, name=f"lang_{user.id}"
     )
 
-
 async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     lang = "en" if q.data == "lang_en" else "tr"
+
+    # ✅ Track Language
+    increment_stat(context, f"lang_{lang}")
 
     context.chat_data["lang_chosen"] = True
     for job in context.job_queue.get_jobs_by_name(f"lang_{q.from_user.id}"):
@@ -379,10 +369,13 @@ async def cb_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
     await run_funnel(q.from_user.id, lang, context)
 
-
 async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    
+    # ✅ Track Yes
+    increment_stat(context, "funnel_yes")
+
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     try:
@@ -393,7 +386,7 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
-            photo=SLOT_IMAGE,   # ✅ local file from the same repo, correct .jpg extension
+            photo=SLOT_IMAGE, 
             caption=t["slot_caption"],
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]]
@@ -411,10 +404,13 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         auto_delete(context, q.from_user.id, m.message_id, 7)
 
-
 async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+
+    # ✅ Track No
+    increment_stat(context, "funnel_no")
+
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     try:
@@ -422,7 +418,6 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    # Permanent register-link message — NO auto_delete
     await context.bot.send_message(
         q.from_user.id,
         t["chance_reg"],
@@ -430,7 +425,6 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
         ),
     )
-
     await asyncio.sleep(4)
 
     await context.bot.send_message(
@@ -444,10 +438,13 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ),
     )
 
-
 async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+
+    # ✅ Track Found It
+    increment_stat(context, "funnel_found")
+
     lang = q.data.split("_")[-1]
     t = FUNNEL_TEXTS[lang]
     try:
@@ -460,16 +457,58 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for job in context.job_queue.get_jobs_by_name(f"hourly_reminder_{q.from_user.id}"):
         job.schedule_removal()
 
-
 async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+
+    # ✅ Track Play Now Click
+    increment_stat(context, "reminder_play_clicks")
+
     await q.message.reply_text(
         "Click the button below to register",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("click here to register", url=REGISTER_URL)]]
         ),
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reports Command
+# ─────────────────────────────────────────────────────────────────────────────
+async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin_user(update.effective_user.id, context):
+        return
+
+    users = get_users(context)
+    stats = get_stats(context)
+    
+    total_users = len(users)
+    
+    active_reminders = 0
+    for job in context.job_queue.jobs():
+        if job.name and job.name.startswith("hourly_reminder_"):
+            active_reminders += 1
+
+    report_text = (
+        "📊 **Bot Analytics & Tracking Report**\n\n"
+        f"👤 **Total bot users:** {total_users}\n"
+        f"🇬🇧 English selected: {stats.get('lang_en', 0)}\n"
+        f"🇹🇷 Turkish selected: {stats.get('lang_tr', 0)}\n\n"
+        "👇 **Funnel Button Clicks:**\n"
+        f"✅ 'Yes, Lets play': {stats.get('funnel_yes', 0)}\n"
+        f"❌ 'No, i havent': {stats.get('funnel_no', 0)}\n"
+        f"🎰 'Found it' (Saw slot machine): {stats.get('funnel_found', 0)}\n\n"
+        "🔗 **Link / Reminder Clicks:**\n"
+        f"▶️ 'Play Now' clicked on reminders: {stats.get('reminder_play_clicks', 0)}\n"
+        "*(Note: Direct URL clicks to the casino site cannot be tracked by Telegram bots)*\n\n"
+        "⏰ **Automations Running:**\n"
+        f"Active hourly reminders (users): {active_reminders}\n"
+        f"Hourly reminders sent (total): {stats.get('hourly_reminders_sent', 0)}\n"
+        f"12h Followups sent (total): {stats.get('followups_sent', 0)}"
+    )
+
+    await update.message.reply_text(report_text, parse_mode=ParseMode.MARKDOWN)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Promo & Admin
@@ -482,7 +521,6 @@ def promo_keyboard():
         ]
     )
 
-
 def _format_user_line(i, uid, u):
     if u.get("username"):
         username = f'@{u["username"]}'
@@ -494,14 +532,12 @@ def _format_user_line(i, uid, u):
     tag = " [ADMIN]" if is_adm else ""
     return f"{i}. {username} — `{uid}` — {name} — lang: {lang}{tag}"
 
-
 def _ordered(users):
     return sorted(
         users.items(),
         key=lambda kv: (kv[1].get("is_admin") or int(kv[0]) in ADMIN_IDS),
         reverse=True,
     )
-
 
 def _build_admin_page(users, page):
     ordered = _ordered(users)
@@ -540,7 +576,6 @@ def _build_admin_page(users, page):
     )
     return text, InlineKeyboardMarkup(buttons)
 
-
 async def send_admin_panel(update, context, page=1, edit=False):
     try:
         users = get_users(context)
@@ -565,7 +600,6 @@ async def send_admin_panel(update, context, page=1, edit=False):
             update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=kb
         )
 
-
 def _chunk_users(users):
     chunks, current, current_len = [], [], 0
     for i, (uid, u) in enumerate(_ordered(users), 1):
@@ -580,7 +614,6 @@ def _chunk_users(users):
     if current:
         chunks.append(current)
     return chunks
-
 
 async def send_full_list(update, context):
     users = get_users(context)
@@ -599,23 +632,6 @@ async def send_full_list(update, context):
             pass
         await asyncio.sleep(0.5)
 
-
-async def notify_admin_new_user(context, user):
-    if user.id in ADMIN_IDS:
-        return
-    uname = f"@{user.username}" if user.username else "(no username)"
-    name = user.full_name or "(no name)"
-    ts = datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        await context.bot.send_message(
-            list(ADMIN_IDS)[0],
-            f" New user started the bot\n\n ID: `{user.id}`\n Username: {uname}\n Name: {name}\n Time: {ts}",
-            parse_mode=ParseMode.HTML,
-        )
-    except Exception:
-        pass
-
-
 async def send_global_promo(context):
     users = get_users(context)
     idx = context.application.bot_data.get("promo_global_idx", 0)
@@ -633,7 +649,6 @@ async def send_global_promo(context):
         await asyncio.sleep(0.3)
     logger.info("Promo #%d sent to %d (failed %d)", idx + 1, sent, failed)
 
-
 def schedule_global_promo(job_queue):
     for job in job_queue.get_jobs_by_name(GLOBAL_PROMO_JOB_NAME):
         job.schedule_removal()
@@ -644,12 +659,10 @@ def schedule_global_promo(job_queue):
         name=GLOBAL_PROMO_JOB_NAME,
     )
 
-
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
         return
     await send_admin_panel(update, context, page=1)
-
 
 async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -663,7 +676,6 @@ async def cb_admin_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
         page = 1
     await send_admin_panel(update, context, page=page, edit=True)
 
-
 async def cb_admin_full(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
@@ -671,7 +683,6 @@ async def cb_admin_full(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await q.answer()
     await send_full_list(update, context)
-
 
 async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -685,7 +696,6 @@ async def cb_admin_proceed(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
     await run_funnel(q.from_user.id, "en", context)
 
-
 async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin_user(update.effective_user.id, context):
@@ -694,7 +704,6 @@ async def cb_admin_send_promo(update: Update, context: ContextTypes.DEFAULT_TYPE
     await q.answer("Starting promo blast...")
     await send_global_promo(context)
     await q.message.reply_text("✅ Promo blast sent to all users!")
-
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
@@ -705,13 +714,11 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.HTML,
     )
 
-
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin_user(update.effective_user.id, context):
         return
     context.application.bot_data.pop("awaiting_broadcast", None)
     await update.message.reply_text("Broadcast cancelled.")
-
 
 async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.application.bot_data.get("awaiting_broadcast")
@@ -734,20 +741,17 @@ async def handle_broadcast_payload(update: Update, context: ContextTypes.DEFAULT
         parse_mode=ParseMode.HTML,
     )
 
-
 def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(context.error, Conflict):
         logger.error("⚠️ CONFLICT: duplicate instance polling. Check Render services.")
     else:
         logger.error("Update %s error %s", update, context.error, exc_info=context.error)
 
-
 async def on_startup(app: Application):
     users = load_all_users()
     app.bot_data["users"] = users
     logger.info("Loaded %d users into memory at startup", len(users))
     schedule_global_promo(app.job_queue)
-
 
 def main():
     app = (
@@ -759,10 +763,16 @@ def main():
         .write_timeout(30)
         .build()
     )
+    
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    
+    # Reports
+    app.add_handler(CommandHandler("WHATSTHEREPORTS", cmd_whats_the_reports))
+    app.add_handler(CommandHandler("whatsthereports", cmd_whats_the_reports))
+
     app.add_handler(CallbackQueryHandler(cb_lang, pattern="^lang_"))
     app.add_handler(CallbackQueryHandler(cb_admin_page, pattern=r"^admin_page_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_full, pattern=r"^admin_full$"))
@@ -774,6 +784,7 @@ def main():
     app.add_handler(CallbackQueryHandler(cb_funnel_no, pattern="^funnel_no_"))
     app.add_handler(CallbackQueryHandler(cb_funnel_found, pattern="^funnel_found_"))
     app.add_handler(CallbackQueryHandler(cb_reminder_play, pattern="^reminder_play$"))
+    
     app.add_handler(
         MessageHandler(filters.ALL & ~filters.COMMAND, handle_broadcast_payload)
     )
@@ -782,7 +793,6 @@ def main():
     time.sleep(STARTUP_GRACE_SECONDS)
     logger.info("Starting bot (long polling)…")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-
 
 if __name__ == "__main__":
     main()
