@@ -65,6 +65,14 @@ FUNNEL_TEXTS = {
     "en": {
         "welcome": "you're 1 click away from getting 50,000 lira",
         "prompt_reg": "Click the button below to register",
+        # ✅ FIX: permanent promo (never auto-deleted) — shown with the register button
+        "permanent_promo": (
+            "🎰 1000₺ NO-DEPOSIT FREE SPINS\n\n"
+            "✅ Spin Value: 10₺\n"
+            "✅ Freespin Amount: 100\n"
+            "✅ Gates of Olympus\n\n"
+            "💰 5000₺ Withdrawal Opportunity"
+        ),
         "btn_reg": "click here to register",
         "checkpoint": "have you registered so i can send you which game to play to win 50,000 lira",
         "btn_yes": "yes, Lets play",
@@ -86,6 +94,14 @@ FUNNEL_TEXTS = {
     "tr": {
         "welcome": "50.000 lira kazanmak için 1 tık uzaktasınız",
         "prompt_reg": "Kayıt olmak için aşağıdaki butona tıklayın",
+        # ✅ FIX: permanent promo (never auto-deleted) — shown with the register button
+        "permanent_promo": (
+            "🎰 1000₺ YATIRIMSIZ FREE SPINS\n\n"
+            "✅ Spin Değeri: 10₺\n"
+            "✅ Freespin Miktarı: 100\n"
+            "✅ Gates of Olympus\n\n"
+            "💰 5000₺ Çekim Fırsatı"
+        ),
         "btn_reg": "kayıt olmak için buraya tıklayın",
         "checkpoint": "50.000 lira kazanmak için hangi oyunu oynayacağınızı gönderebilmem için kayıt oldunuz mu?",
         "btn_yes": "evet, hadi oynayalım",
@@ -268,19 +284,21 @@ def start_2h_reminder(context, chat_id):
 # ─────────────────────────────────────────────────────────────────────────────
 async def run_funnel(chat_id, lang, context):
     t = FUNNEL_TEXTS[lang]
+
+    # Welcome (no link) — still auto-deleted after 7s
     m1 = await context.bot.send_message(chat_id, t["welcome"])
     auto_delete(context, chat_id, m1.message_id, 7)
 
     await asyncio.sleep(2)
 
-    m2 = await context.bot.send_message(
+    # ✅ FIX: permanent promo + register button — NOT auto-deleted
+    await context.bot.send_message(
         chat_id,
-        t["prompt_reg"],
+        t["permanent_promo"],
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
         ),
     )
-    auto_delete(context, chat_id, m2.message_id, 7)
 
     await asyncio.sleep(4)
 
@@ -397,14 +415,14 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    m1 = await context.bot.send_message(
+    # ✅ FIX: register-link message is permanent — NO auto_delete
+    await context.bot.send_message(
         q.from_user.id,
         t["chance_reg"],
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
         ),
     )
-    auto_delete(context, q.from_user.id, m1.message_id, 7)
 
     await asyncio.sleep(4)
 
@@ -445,7 +463,7 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [[InlineKeyboardButton("click here to register", url=REGISTER_URL)]]
         ),
     )
-    
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Promo & Admin
 # ─────────────────────────────────────────────────────────────────────────────
