@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-""" philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + 2h Reminder + Global Promo """
+""" philisteps bot — 7-Second Auto-Delete Funnel + 12h Followup + Hourly Reminder + Global Promo """
 
 import asyncio
 import json
@@ -34,13 +34,22 @@ ADMIN_IDS = {
 
 REGISTER_URL = "https://t2m.co/xwintelegram"
 
+# ✅ Local file in the SAME repo as this script (must be in the repo root)
+SLOT_IMAGE = "slot_machine.jpg"
+
 SEED_FILE = "seed_users.json"
 USERS_FILE = "users.json"
 BROADCAST_DELAY = 0.3
 PROMO_INTERVAL_SECONDS = 5 * 3600
 PROMO_START_DELAY = 5 * 3600
+
+# 12h follow-up (unchanged)
 FOLLOWUP_INTERVAL_SECONDS = 12 * 3600
-REMINDER_2H_DELAY = 2 * 3600  # ✅ 2-hour reminder delay
+
+# ✅ Hourly reminder (replaces the old one-shot 2h reminder)
+HOURLY_REMINDER_INTERVAL_SECONDS = 3600
+HOURLY_REMINDER_FIRST_DELAY = 3600  # first reminder 1 hour after /start
+
 STARTUP_GRACE_SECONDS = 20
 
 TR_TZ = timezone(timedelta(hours=3))
@@ -65,7 +74,7 @@ FUNNEL_TEXTS = {
     "en": {
         "welcome": "you're 1 click away from getting 50,000 lira",
         "prompt_reg": "Click the button below to register",
-        # ✅ FIX: permanent promo (never auto-deleted) — shown with the register button
+        # Permanent promo (never auto-deleted) — also used by the hourly reminder
         "permanent_promo": (
             "🎰 1000₺ NO-DEPOSIT FREE SPINS\n\n"
             "✅ Spin Value: 10₺\n"
@@ -94,7 +103,7 @@ FUNNEL_TEXTS = {
     "tr": {
         "welcome": "50.000 lira kazanmak için 1 tık uzaktasınız",
         "prompt_reg": "Kayıt olmak için aşağıdaki butona tıklayın",
-        # ✅ FIX: permanent promo (never auto-deleted) — shown with the register button
+        # Permanent promo (never auto-deleted) — also used by the hourly reminder
         "permanent_promo": (
             "🎰 1000₺ YATIRIMSIZ FREE SPINS\n\n"
             "✅ Spin Değeri: 10₺\n"
@@ -241,41 +250,39 @@ def start_12h_followup(context, chat_id):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 2-Hour Reminder Sequence (5 messages, 5s apart, LAST one has button)
+# ✅ Hourly Reminder — sends the promo text + sign-up link every hour
 # ─────────────────────────────────────────────────────────────────────────────
-async def send_2h_reminder(context: ContextTypes.DEFAULT_TYPE):
+async def send_hourly_reminder(context: ContextTypes.DEFAULT_TYPE):
     job = context.job
     chat_id = job.chat_id
     users = get_users(context)
     user = users.get(str(chat_id), {})
     lang = user.get("lang", "en")
     t = FUNNEL_TEXTS[lang]
-    messages = t["reminder_2h"]
     try:
-        for msg in messages[:-1]:
-            await context.bot.send_message(chat_id=chat_id, text=msg)
-            await asyncio.sleep(5)
         await context.bot.send_message(
             chat_id=chat_id,
-            text=messages[-1],
+            text=t["permanent_promo"],
             reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton(t["reminder_2h_btn"], url=REGISTER_URL)]]
+                [[InlineKeyboardButton(t["btn_reg"], url=REGISTER_URL)]]
             ),
         )
     except Forbidden:
-        logger.info(f"2h reminder skipped (user blocked bot): {chat_id}")
-    except Exception as e:
-        logger.error(f"2h reminder error for {chat_id}: {e}")
-
-
-def start_2h_reminder(context, chat_id):
-    for job in context.job_queue.get_jobs_by_name(f"reminder2h_{chat_id}"):
+        logger.info(f"Hourly reminder skipped (user blocked bot): {chat_id}")
         job.schedule_removal()
-    context.job_queue.run_once(
-        send_2h_reminder,
-        when=REMINDER_2H_DELAY,
+    except Exception as e:
+        logger.error(f"Hourly reminder error for {chat_id}: {e}")
+
+
+def start_hourly_reminder(context, chat_id):
+    for job in context.job_queue.get_jobs_by_name(f"hourly_reminder_{chat_id}"):
+        job.schedule_removal()
+    context.job_queue.run_repeating(
+        send_hourly_reminder,
+        interval=HOURLY_REMINDER_INTERVAL_SECONDS,
+        first=HOURLY_REMINDER_FIRST_DELAY,
         chat_id=chat_id,
-        name=f"reminder2h_{chat_id}",
+        name=f"hourly_reminder_{chat_id}",
     )
 
 
@@ -291,7 +298,7 @@ async def run_funnel(chat_id, lang, context):
 
     await asyncio.sleep(2)
 
-    # ✅ FIX: permanent promo + register button — NOT auto-deleted
+    # Permanent promo + register button — NOT auto-deleted
     await context.bot.send_message(
         chat_id,
         t["permanent_promo"],
@@ -332,7 +339,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     start_12h_followup(context, user.id)
-    start_2h_reminder(context, user.id)
+    start_hourly_reminder(context, user.id)   # ✅ hourly reminder
     context.chat_data["lang_chosen"] = False
 
     await update.message.reply_text(
@@ -386,7 +393,7 @@ async def cb_funnel_yes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         m = await context.bot.send_photo(
             chat_id=q.from_user.id,
-            photo="slot_machine.jpeg",
+            photo=SLOT_IMAGE,   # ✅ local file from the same repo, correct .jpg extension
             caption=t["slot_caption"],
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton(t["btn_found"], callback_data=f"funnel_found_{lang}")]]
@@ -415,7 +422,7 @@ async def cb_funnel_no(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    # ✅ FIX: register-link message is permanent — NO auto_delete
+    # Permanent register-link message — NO auto_delete
     await context.bot.send_message(
         q.from_user.id,
         t["chance_reg"],
@@ -450,7 +457,7 @@ async def cb_funnel_found(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await context.bot.send_message(q.from_user.id, t["god_mode"])
     for job in context.job_queue.get_jobs_by_name(f"followup_{q.from_user.id}"):
         job.schedule_removal()
-    for job in context.job_queue.get_jobs_by_name(f"reminder2h_{q.from_user.id}"):
+    for job in context.job_queue.get_jobs_by_name(f"hourly_reminder_{q.from_user.id}"):
         job.schedule_removal()
 
 
