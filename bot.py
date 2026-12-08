@@ -26,11 +26,17 @@ TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise SystemExit("BOT_TOKEN env var not set")
 
+# ✅ FIXED: Now supports multiple admin IDs separated by commas in Render
 ADMIN_IDS = {
     8048582254,
     6668205975,
-    int(os.environ.get("ADMIN_ID", "8297728256")),
 }
+
+env_admin = os.environ.get("ADMIN_ID", "8297728256")
+for _id in env_admin.split(","):
+    _id = _id.strip()
+    if _id.isdigit():
+        ADMIN_IDS.add(int(_id))
 
 REGISTER_URL = "https://t2m.co/xwintelegram"
 SLOT_IMAGE = "slot_machine.jpg"
@@ -465,7 +471,6 @@ async def cb_reminder_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Reports Command
 # ─────────────────────────────────────────────────────────────────────────────
 async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # ✅ Added Logging to confirm the bot sees the command
     logger.info(f"Received /WHATSTHEREPORTS command from user {update.effective_user.id}")
 
     if not is_admin_user(update.effective_user.id, context):
@@ -501,7 +506,6 @@ async def cmd_whats_the_reports(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     try:
-        # ✅ Removed Markdown completely so it cannot fail to send
         await update.message.reply_text(report_text)
         logger.info("Report sent successfully.")
     except Exception as e:
@@ -766,7 +770,6 @@ def main():
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     
-    # ✅ Added both uppercase and lowercase
     app.add_handler(CommandHandler("WHATSTHEREPORTS", cmd_whats_the_reports))
     app.add_handler(CommandHandler("whatsthereports", cmd_whats_the_reports))
 
